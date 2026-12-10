@@ -415,7 +415,7 @@ real clips via manifest.
 - [x] Phase 1: domain, ports, fakes
 - [x] Phase 2: ingest
 - [x] Phase 3: model adapters + remote server + prompts
-- [ ] Phase 4: storage
+- [x] Phase 4: storage
 - [ ] Phase 5: indexing pipeline
 - [ ] Phase 6: search pipeline
 - [ ] Phase 7: clip cutter
