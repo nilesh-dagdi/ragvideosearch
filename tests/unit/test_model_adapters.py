@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import json
+import math
+from typing import Any
+
+import numpy as np
+import pytest
+
+from sceneseek.domain.errors import ModelResponseError
+from sceneseek.domain.models import Frame, SegmentFrames
+from sceneseek.models.bge import RemoteBgeEmbedder
+from sceneseek.models.ollama_vlm import (
+    OllamaVLM,
+    text_score,
+    yes_score_from_logprobs,
+)
+from sceneseek.models.prompts import prompt_version
+from sceneseek.models.siglip import RemoteSiglipEmbedder
+
+
+class StubPoster:
+    def __init__(self, responses: dict[str, Any]) -> None:
+        self._responses = responses
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((path, payload))
+        value = self._responses[path]
+        if isinstance(value, list):
+            return value.pop(0)
+        return value
+
+
+def _segment(index: int = 0) -> SegmentFrames:
+    return SegmentFrames(
+        video_id="v1",
+        index=index,
+        start_s=0.0,
+        end_s=3.0,
+        frames=(Frame(0.5, b"jpeg-a"), Frame(1.5, b"jpeg-b")),
+    )
+
+
+def _caption_json() -> str:
+    return json.dumps(
+        {
+            "summary": "A red screen.",
+            "actions": [],
+            "objects": [],
+            "scene": "studio",
+            "people": [],
+            "mood": "neutral",
+            "tags": ["red"],
+        }
+    )
+
+
+def _yes_no_logprobs(p_yes: float = 0.9) -> dict[str, Any]:
+    return {
+        "token": "Yes",
+        "logprob": math.log(0.9),
+        "top_logprobs": [
+            {"token": "Yes", "logprob": math.log(p_yes)},
+            {"token": "No", "logprob": math.log(1 - p_yes)},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_siglip_normalizes_and_sends_batch_size() -> None:
+    stub = StubPoster({"/embed/visual-images": {"vectors": [[3.0, 4.0], [0.0, 5.0]]}})
+    embedder = RemoteSiglipEmbedder(stub, batch_size=8, dim=2)
+
+    matrix = await embedder.embed_images([b"a", b"b"])
+
+    assert matrix.shape == (2, 2)
+    assert np.allclose(np.linalg.norm(matrix, axis=1), 1.0)
+    _, payload = stub.calls[0]
+    assert payload["batch_size"] == 8
+    assert len(payload["images"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_siglip_empty_input_skips_request() -> None:
+    stub = StubPoster({})
+    embedder = RemoteSiglipEmbedder(stub, dim=4)
+    matrix = await embedder.embed_images([])
+    assert matrix.shape == (0, 4)
+    assert stub.calls == []
+
+
+@pytest.mark.asyncio
+async def test_siglip_rejects_wrong_dim() -> None:
+    stub = StubPoster({"/embed/visual-text": {"vectors": [[1.0, 2.0, 3.0]]}})
+    embedder = RemoteSiglipEmbedder(stub, dim=2)
+    with pytest.raises(ModelResponseError):
+        await embedder.embed_text(["hello"])
+
+
+@pytest.mark.asyncio
+async def test_bge_normalizes() -> None:
+    stub = StubPoster({"/embed/text": {"vectors": [[0.0, 9.0]]}})
+    embedder = RemoteBgeEmbedder(stub, dim=2)
+    matrix = await embedder.embed(["hello"])
+    assert matrix.shape == (1, 2)
+    assert np.allclose(matrix[0], [0.0, 1.0])
+
+
+def test_yes_score_from_logprobs_is_graded() -> None:
+    score = yes_score_from_logprobs(_yes_no_logprobs(0.9))
+    assert score is not None
+    assert score == pytest.approx(0.9, abs=1e-6)
+    low = yes_score_from_logprobs(_yes_no_logprobs(0.1))
+    assert low == pytest.approx(0.1, abs=1e-6)
+
+
+def test_yes_score_missing_top_logprobs() -> None:
+    assert yes_score_from_logprobs({"token": "Yes", "logprob": -0.1}) is None
+
+
+def test_text_score() -> None:
+    assert text_score("yes") == 1.0
+    assert text_score(" Yes.") == 1.0
+    assert text_score("No") == 0.0
+    assert text_score("sorry") == 0.0
+
+
+@pytest.mark.asyncio
+async def test_ollama_caption_parses_structured_output() -> None:
+    stub = StubPoster({"/api/chat": {"message": {"content": _caption_json()}}})
+    vlm = OllamaVLM(stub, model="m", caption_prompt="cap", rerank_prompt="re")
+
+    captions = await vlm.caption([_segment()])
+
+    assert captions[0] is not None
+    assert captions[0].summary == "A red screen."
+    path, payload = stub.calls[0]
+    assert path == "/api/chat"
+    assert payload["format"]["type"] == "object"
+    assert payload["options"]["num_ctx"] == 8192
+    assert len(payload["messages"][0]["images"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_ollama_caption_strips_code_fences() -> None:
+    content = f"```json\n{_caption_json()}\n```"
+    stub = StubPoster({"/api/chat": {"message": {"content": content}}})
+    vlm = OllamaVLM(stub, model="m", caption_prompt="cap", rerank_prompt="re")
+    captions = await vlm.caption([_segment()])
+    assert captions[0] is not None
+
+
+@pytest.mark.asyncio
+async def test_ollama_caption_invalid_json_returns_none() -> None:
+    stub = StubPoster({"/api/chat": {"message": {"content": "not json"}}})
+    vlm = OllamaVLM(stub, model="m", caption_prompt="cap", rerank_prompt="re")
+    captions = await vlm.caption([_segment()])
+    assert captions == [None]
+
+
+@pytest.mark.asyncio
+async def test_ollama_rerank_uses_logprobs() -> None:
+    stub = StubPoster({"/api/generate": {"response": "Yes", "logprobs": [_yes_no_logprobs(0.8)]}})
+    vlm = OllamaVLM(stub, model="m", caption_prompt="cap", rerank_prompt="Query: {query}")
+
+    scores = await vlm.score("a red screen", [_segment(), _segment(1)])
+
+    assert len(scores) == 2
+    assert all(score == pytest.approx(0.8, abs=1e-6) for score in scores)
+    _, payload = stub.calls[0]
+    assert "a red screen" in payload["prompt"]
+    assert "{query}" not in payload["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_ollama_rerank_falls_back_to_text() -> None:
+    stub = StubPoster({"/api/generate": {"response": "No"}})
+    vlm = OllamaVLM(stub, model="m", caption_prompt="cap", rerank_prompt="Q: {query}")
+    scores = await vlm.score("x", [_segment()])
+    assert scores == [0.0]
+
+
+@pytest.mark.asyncio
+async def test_ollama_rerank_without_frames_is_zero() -> None:
+    stub = StubPoster({})
+    vlm = OllamaVLM(stub, model="m", caption_prompt="cap", rerank_prompt="Q: {query}")
+    empty = SegmentFrames("v1", 0, 0.0, 1.0, ())
+    assert await vlm.score("x", [empty]) == [0.0]
+    assert await vlm.caption([empty]) == [None]
+    assert stub.calls == []
+
+
+def test_prompt_version_is_stable() -> None:
+    version = prompt_version("caption_v1")
+    assert version.startswith("caption_v1-")
+    assert version == prompt_version("caption_v1")

@@ -1,0 +1,6 @@
+You are checking whether a short video clip matches a search query.
+
+Query: {query}
+
+Look only at the provided frames. Answer with a single word: "yes" if the clip
+clearly shows or depicts what the query describes, otherwise "no". Do not explain.

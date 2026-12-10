@@ -2,7 +2,7 @@
 # Usage:  .\tasks.ps1 <task>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("install", "lint", "format", "type", "test", "test-cov", "up", "down", "tunnel", "deploy", "eval", "server", "health", "clean", "help")]
+    [ValidateSet("install", "lint", "format", "type", "test", "test-cov", "up", "down", "tunnel", "deploy", "probe", "eval", "server", "health", "clean", "help")]
     [string]$Task = "help"
 )
 
@@ -66,6 +66,10 @@ switch ($Task) {
         Step "deploy model server to vaultstack"
         & (Join-Path $PSScriptRoot "scripts/deploy_model_server.ps1")
     }
+    "probe" {
+        Step "probe ollama logprobs + structured output"
+        uv run python scripts/probe_ollama.py
+    }
     "eval" {
         Step "run evaluation"
         uv run python eval/run_eval.py
@@ -88,6 +92,6 @@ switch ($Task) {
         Remove-Item -Recurse -Force .pytest_cache, .mypy_cache, .ruff_cache, data/clips, data/cache -ErrorAction SilentlyContinue
     }
     default {
-        Write-Host "tasks: install | lint | format | type | test | test-cov | up | down | tunnel | deploy | eval | server | health | clean"
+        Write-Host "tasks: install | lint | format | type | test | test-cov | up | down | tunnel | deploy | probe | eval | server | health | clean"
     }
 }

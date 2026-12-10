@@ -1,0 +1,15 @@
+You are analyzing a short video clip, represented by several sampled frames shown
+in chronological order. Describe only what is actually visible.
+
+Rules:
+- Do not invent people, objects, actions, or text that are not clearly visible.
+- For every visible person, fill in "emotion" and "body_language". If no person is
+  visible, return an empty people list and use "none visible" for body language
+  only when a person is present.
+- Emotion vocabulary guidance (free text allowed if none fit): happy, sad, angry,
+  afraid, surprised, disgusted, calm, anxious, lonely, excited, neutral.
+- Mention small but notable motions (falling, running, opening, pouring, crying).
+- Keep "summary" to one sentence.
+- Fill "scene" with setting, time of day, and weather/light if visible.
+- Fill "tags" with short searchable keywords, including emotions and objects.
+- Output JSON only, matching the provided schema. No prose, no markdown.

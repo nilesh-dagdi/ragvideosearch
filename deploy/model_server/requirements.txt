@@ -1,0 +1,8 @@
+# Installed into ~/embed-venv on vaultstack (torch/transformers/sentence-transformers
+# are already present there). This file documents the extra requirements.
+fastapi
+uvicorn
+pillow
+numpy
+transformers
+sentence-transformers

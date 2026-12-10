@@ -411,10 +411,10 @@ real clips via manifest.
 
 ## 13. Execution checklist
 
-- [ ] Phase 0: scaffold, CI green
-- [ ] Phase 1: domain, ports, fakes
-- [ ] Phase 2: ingest
-- [ ] Phase 3: model adapters + remote server + prompts
+- [x] Phase 0: scaffold, CI green
+- [x] Phase 1: domain, ports, fakes
+- [x] Phase 2: ingest
+- [x] Phase 3: model adapters + remote server + prompts
 - [ ] Phase 4: storage
 - [ ] Phase 5: indexing pipeline
 - [ ] Phase 6: search pipeline
