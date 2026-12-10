@@ -56,6 +56,8 @@ clips:
   ffmpeg_dir: D:/editrepo/tools/ffmpeg/bin
   crf: 23
   preset: veryfast
+  timeout_s: 180
+  concurrency: 2
 
 queue:
   backend: background

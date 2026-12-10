@@ -418,7 +418,7 @@ real clips via manifest.
 - [x] Phase 4: storage
 - [x] Phase 5: indexing pipeline
 - [x] Phase 6: search pipeline
-- [ ] Phase 7: clip cutter
+- [x] Phase 7: clip cutter
 - [ ] Phase 8: REST API (thin slice done)
 - [ ] Phase 9: evaluation harness
 - [ ] Phase 10: performance, metrics, README

@@ -192,6 +192,15 @@ class MetadataStore:
             session.commit()
             return row
 
+    async def upsert_clip(self, row: ClipRow) -> ClipRow:
+        return await self._run(self._upsert_clip, row)
+
+    def _upsert_clip(self, row: ClipRow) -> ClipRow:
+        with self._session() as session:
+            merged = session.merge(row)
+            session.commit()
+            return merged
+
     async def get_clip(self, clip_id: str) -> ClipRow | None:
         return await self._run(self._get_clip, clip_id)
 

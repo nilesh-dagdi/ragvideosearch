@@ -1,0 +1,1 @@
+"""Clip cutting with ffmpeg."""

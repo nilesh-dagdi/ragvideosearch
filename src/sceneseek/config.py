@@ -118,6 +118,8 @@ class ClipsConfig(_Section):
     ffmpeg_dir: str = "D:/editrepo/tools/ffmpeg/bin"
     crf: int = Field(default=23, ge=0, le=51)
     preset: str = "veryfast"
+    timeout_s: float = Field(default=180.0, gt=0)
+    concurrency: int = Field(default=2, ge=1)
 
 
 class QueueConfig(_Section):
