@@ -1,0 +1,20 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: sceneseek-qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - ./data/qdrant:/qdrant/storage
+
+  # Optional: only needed when SCENESEEK_QUEUE__BACKEND=arq.
+  # Start with: docker compose --profile queue up -d
+  redis:
+    image: redis:7-alpine
+    container_name: sceneseek-redis
+    restart: unless-stopped
+    profiles: ["queue"]
+    ports:
+      - "6379:6379"

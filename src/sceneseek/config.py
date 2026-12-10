@@ -1,0 +1,206 @@
+"""Application configuration.
+
+Layered settings: init args > environment (`SCENESEEK_*`) > `.env` > YAML
+(`configs/default.yaml`) > secrets. All tunables live here; nothing is
+hard-coded in the pipelines.
+"""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal, cast
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    YamlConfigSettingsSource,
+)
+
+VectorMode = Literal["mean", "per_frame"]
+QueueBackend = Literal["background", "arq"]
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class PathsConfig(_Section):
+    data_dir: Path = Path("./data")
+
+
+class LimitsConfig(_Section):
+    max_upload_mb: int = Field(default=2048, ge=1)
+    allowed_ext: list[str] = Field(
+        default_factory=lambda: [".mp4", ".mov", ".mkv", ".webm", ".avi"]
+    )
+
+    @field_validator("allowed_ext")
+    @classmethod
+    def _normalize_ext(cls, value: list[str]) -> list[str]:
+        normalized = []
+        for ext in value:
+            ext = ext.strip().lower()
+            if not ext.startswith("."):
+                ext = f".{ext}"
+            normalized.append(ext)
+        return normalized
+
+
+class SegmentationConfig(_Section):
+    detector: str = "adaptive"
+    min_segment_s: float = Field(default=1.5, gt=0)
+    max_segment_s: float = Field(default=8.0, gt=0)
+    window_s: float = Field(default=5.0, gt=0)
+    overlap_s: float = Field(default=1.0, ge=0)
+    frames_per_segment: int = Field(default=5, ge=1, le=16)
+    vector_mode: VectorMode = "mean"
+
+    @field_validator("overlap_s")
+    @classmethod
+    def _overlap_lt_window(cls, value: float) -> float:
+        return value
+
+    def validate_bounds(self) -> None:
+        if self.min_segment_s > self.max_segment_s:
+            raise ValueError("min_segment_s must be <= max_segment_s")
+        if self.overlap_s >= self.window_s:
+            raise ValueError("overlap_s must be < window_s")
+
+
+class EmbedServerConfig(_Section):
+    base_url: str = "http://127.0.0.1:11435"
+    timeout_s: float = Field(default=60.0, gt=0)
+    batch_size: int = Field(default=16, ge=1)
+
+
+class VlmConfig(_Section):
+    base_url: str = "http://127.0.0.1:11434"
+    model: str = "qwen2.5vl:7b"
+    num_ctx: int = Field(default=8192, ge=1024)
+    max_image_side: int = Field(default=448, ge=64)
+    max_frames: int = Field(default=5, ge=1, le=10)
+    concurrency: int = Field(default=1, ge=1)
+    timeout_s: float = Field(default=120.0, gt=0)
+    retries: int = Field(default=3, ge=0)
+    keep_alive: str = "30m"
+
+
+class ModelsConfig(_Section):
+    image_embedder: str = "google/siglip2-base-patch16-224"
+    text_embedder: str = "BAAI/bge-m3"
+    embed_batch_size: int = Field(default=16, ge=1)
+
+
+class IndexConfig(_Section):
+    version_prefix: str = "v1"
+    max_failed_ratio: float = Field(default=0.2, ge=0, le=1)
+    chunk_segments: int = Field(default=32, ge=1)
+
+
+class SearchConfig(_Section):
+    candidate_k: int = Field(default=30, ge=1)
+    rerank: bool = True
+    rerank_k: int = Field(default=10, ge=1)
+    rerank_weight: float = Field(default=0.6, ge=0, le=1)
+    min_score: float = 0.0
+    merge_gap_s: float = Field(default=1.0, ge=0)
+    max_clip_s: float = Field(default=15.0, gt=0)
+    query_expansion: bool = False
+
+
+class ClipsConfig(_Section):
+    pad_s: float = Field(default=0.5, ge=0)
+    fast_copy: bool = False
+    ffmpeg_dir: str = "D:/editrepo/tools/ffmpeg/bin"
+    crf: int = Field(default=23, ge=0, le=51)
+    preset: str = "veryfast"
+
+
+class QueueConfig(_Section):
+    backend: QueueBackend = "background"
+
+
+class QdrantConfig(_Section):
+    url: str = "http://127.0.0.1:6333"
+    api_key: str | None = None
+    collection: str = "segments"
+    frames_collection: str = "frames"
+
+
+class Settings(BaseSettings):
+    """Root settings object."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="SCENESEEK_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        yaml_file=os.environ.get("SCENESEEK_CONFIG", "configs/default.yaml"),
+        yaml_file_encoding="utf-8",
+    )
+
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    segmentation: SegmentationConfig = Field(default_factory=SegmentationConfig)
+    embed_server: EmbedServerConfig = Field(default_factory=EmbedServerConfig)
+    vlm: VlmConfig = Field(default_factory=VlmConfig)
+    models: ModelsConfig = Field(default_factory=ModelsConfig)
+    index: IndexConfig = Field(default_factory=IndexConfig)
+    search: SearchConfig = Field(default_factory=SearchConfig)
+    clips: ClipsConfig = Field(default_factory=ClipsConfig)
+    queue: QueueConfig = Field(default_factory=QueueConfig)
+    qdrant: QdrantConfig = Field(default_factory=QdrantConfig)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        yaml_source = YamlConfigSettingsSource(settings_cls)
+        return (init_settings, env_settings, dotenv_settings, yaml_source, file_secret_settings)
+
+    def model_post_init(self, __context: object) -> None:
+        self.segmentation.validate_bounds()
+
+    @property
+    def data_dir(self) -> Path:
+        return Path(self.paths.data_dir).expanduser().resolve()
+
+    @property
+    def videos_dir(self) -> Path:
+        return self.data_dir / "videos"
+
+    @property
+    def clips_dir(self) -> Path:
+        return self.data_dir / "clips"
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.data_dir / "cache"
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "sceneseek.db"
+
+    def ensure_dirs(self) -> None:
+        for path in (self.data_dir, self.videos_dir, self.clips_dir, self.cache_dir):
+            path.mkdir(parents=True, exist_ok=True)
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+
+
+def load_settings(**overrides: object) -> Settings:
+    """Build a settings object with explicit overrides (useful in tests)."""
+    return Settings(**cast(dict[str, Any], overrides))

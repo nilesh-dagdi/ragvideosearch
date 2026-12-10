@@ -1,0 +1,66 @@
+paths:
+  data_dir: ./data
+
+limits:
+  max_upload_mb: 2048
+  allowed_ext: [.mp4, .mov, .mkv, .webm, .avi]
+
+segmentation:
+  detector: adaptive
+  min_segment_s: 1.5
+  max_segment_s: 8.0
+  window_s: 5.0
+  overlap_s: 1.0
+  frames_per_segment: 5
+  vector_mode: mean
+
+embed_server:
+  base_url: http://127.0.0.1:11435
+  timeout_s: 60
+  batch_size: 16
+
+vlm:
+  base_url: http://127.0.0.1:11434
+  model: qwen2.5vl:7b
+  num_ctx: 8192
+  max_image_side: 448
+  max_frames: 5
+  concurrency: 1
+  timeout_s: 120
+  retries: 3
+  keep_alive: 30m
+
+models:
+  image_embedder: google/siglip2-base-patch16-224
+  text_embedder: BAAI/bge-m3
+  embed_batch_size: 16
+
+index:
+  version_prefix: v1
+  max_failed_ratio: 0.2
+  chunk_segments: 32
+
+search:
+  candidate_k: 30
+  rerank: true
+  rerank_k: 10
+  rerank_weight: 0.6
+  min_score: 0.0
+  merge_gap_s: 1.0
+  max_clip_s: 15.0
+  query_expansion: false
+
+clips:
+  pad_s: 0.5
+  fast_copy: false
+  ffmpeg_dir: D:/editrepo/tools/ffmpeg/bin
+  crf: 23
+  preset: veryfast
+
+queue:
+  backend: background
+
+qdrant:
+  url: http://127.0.0.1:6333
+  collection: segments
+  frames_collection: frames

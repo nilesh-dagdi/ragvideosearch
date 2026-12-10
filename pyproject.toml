@@ -1,0 +1,100 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sceneseek"
+version = "0.1.0"
+description = "Video scene & emotion search (visual RAG) with remote SigLIP/BGE-M3/Qwen inference"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+license = { text = "MIT" }
+authors = [{ name = "SceneSeek" }]
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "pydantic>=2.7",
+  "pydantic-settings>=2.3",
+  "sqlmodel>=0.0.22",
+  "qdrant-client>=1.12",
+  "httpx>=0.27",
+  "structlog>=24.1",
+  "tenacity>=8.5",
+  "PyYAML>=6.0",
+  "av>=13.0",
+  "scenedetect>=0.6.4",
+  "opencv-python-headless>=4.10",
+  "pillow>=10.4",
+  "numpy>=1.26",
+  "python-multipart>=0.0.9",
+  "prometheus-client>=0.20",
+]
+
+[project.optional-dependencies]
+queue = ["arq>=0.26", "redis>=5.0"]
+dev = [
+  "pytest>=8.2",
+  "pytest-asyncio>=0.23",
+  "pytest-cov>=5.0",
+  "hypothesis>=6.100",
+  "respx>=0.21",
+  "ruff>=0.5",
+  "mypy>=1.10",
+  "pre-commit>=3.7",
+  "types-PyYAML>=6.0",
+]
+
+[project.scripts]
+sceneseek-index = "sceneseek.scripts.index_video:main"
+sceneseek-search = "sceneseek.scripts.search:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sceneseek"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4", "RUF"]
+ignore = ["E501", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "B011"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_any_generics = true
+no_implicit_optional = true
+plugins = ["pydantic.mypy"]
+files = ["src/sceneseek"]
+exclude = ["deploy/", "eval/", "scripts/"]
+
+[[tool.mypy.overrides]]
+module = ["scenedetect.*", "av.*", "qdrant_client.*", "sqlmodel.*", "structlog.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+markers = [
+  "remote: requires vaultstack model server and/or Ollama (skipped in CI)",
+  "gpu: requires a local GPU (skipped in CI)",
+  "slow: long-running test",
+]
+
+[tool.coverage.run]
+source = ["src/sceneseek"]
+omit = ["src/sceneseek/models/*", "deploy/*"]
+
+[tool.coverage.report]
+show_missing = true

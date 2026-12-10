@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local config / secrets
+.env
+
+# Runtime data (videos, clips, DB, qdrant storage, caches)
+data/
+
+# Eval artifacts
+eval/results/
+eval/media/
+
+# OS
+.DS_Store
+Thumbs.db
