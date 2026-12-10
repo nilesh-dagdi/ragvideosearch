@@ -42,6 +42,10 @@ class RemoteHttpClient:
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
 
+    async def get_json(self, path: str) -> dict[str, Any]:
+        response = await self._client.get(path)
+        return self._parse(response, path)
+
     async def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] | None = None
         async for attempt in AsyncRetrying(

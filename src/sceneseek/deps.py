@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 from sceneseek.config import Settings, get_settings
 from sceneseek.models.factory import ModelBundle, build_models
+from sceneseek.pipeline.indexing import Indexer
+from sceneseek.pipeline.search import SearchEngine
 from sceneseek.store.files import FileStore
 from sceneseek.store.metadata import MetadataStore
 from sceneseek.store.vector import QdrantVectorStore
@@ -47,4 +49,29 @@ async def build_context(settings: Settings | None = None) -> AppContext:
         metadata=metadata,
         vectors=vectors,
         models=models,
+    )
+
+
+def build_indexer(context: AppContext) -> Indexer:
+    return Indexer(
+        context.settings,
+        metadata=context.metadata,
+        vectors=context.vectors,
+        files=context.files,
+        image_embedder=context.models.image_embedder,
+        text_embedder=context.models.text_embedder,
+        captioner=context.models.captioner,
+        caption_prompt_version=context.models.caption_prompt_version,
+    )
+
+
+def build_search_engine(context: AppContext, index_version: str) -> SearchEngine:
+    return SearchEngine(
+        context.settings,
+        metadata=context.metadata,
+        vectors=context.vectors,
+        image_embedder=context.models.image_embedder,
+        text_embedder=context.models.text_embedder,
+        reranker=context.models.reranker,
+        index_version=index_version,
     )

@@ -6,7 +6,8 @@ timestamps and playable `.mp4` cuts.
 
 ## Status
 
-Under construction, phase by phase. See `PROJECT_PLAN.md` for the full plan.
+Phases 0–8 complete (ingest, stores, indexing, search, clips, REST API). See
+`PROJECT_PLAN.md` for the remaining eval and hardening work.
 
 ## Architecture (summary)
 
@@ -38,6 +39,32 @@ uv run sceneseek-index --video-id <id>
 uv run sceneseek-search "a red screen" --top-k 5
 uv run sceneseek-search "boy looks sad" --video-id <id> --no-rerank
 ```
+
+## API
+
+Run `.\tasks.ps1 server` (docs at `http://127.0.0.1:8000/docs`), then:
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8000/videos -F "file=@clip.mp4;type=video/mp4"
+curl.exe http://127.0.0.1:8000/videos/<id>
+curl.exe -X POST http://127.0.0.1:8000/search -H "Content-Type: application/json" `
+  -d '{"query":"a boy crying","top_k":5}'
+curl.exe -o clip.mp4 "http://127.0.0.1:8000/clips/<id>?start=2&end=4"
+curl.exe -X DELETE http://127.0.0.1:8000/videos/<id>
+```
+
+Responses use `{ "error": { "code", "message" } }` on failure. Every response
+carries an `X-Request-ID` header (client-supplied values are echoed).
+
+| Method | Path | Description |
+|---|---|---|
+| POST | `/videos` | multipart upload → `202 {video_id, status}`; index runs in background |
+| GET | `/videos` | list videos with status/progress counts |
+| GET | `/videos/{id}` | status, duration, progress, index version |
+| DELETE | `/videos/{id}` | remove vectors, rows, video file and cached clips |
+| POST | `/search` | `{query, video_id?, top_k?, rerank?}` → ranked segments |
+| GET | `/clips/{id}?start=&end=` | MP4 cut (supports HTTP Range) |
+| GET | `/health` | Qdrant, embed server, Ollama, active index version |
 
 ## Configuration
 

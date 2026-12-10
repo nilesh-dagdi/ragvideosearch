@@ -10,9 +10,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 from sceneseek.config import get_settings
-from sceneseek.deps import AppContext, build_context
+from sceneseek.deps import AppContext, build_context, build_indexer
 from sceneseek.ingest.probe import probe_video
-from sceneseek.pipeline.indexing import Indexer
 from sceneseek.store.metadata import VideoRow
 
 
@@ -58,16 +57,7 @@ async def _run(path: Path | None, video_id: str | None) -> int:
         else:
             assert path is not None
             resolved_id = await _register(context, path)
-        indexer = Indexer(
-            settings,
-            metadata=context.metadata,
-            vectors=context.vectors,
-            files=context.files,
-            image_embedder=context.models.image_embedder,
-            text_embedder=context.models.text_embedder,
-            captioner=context.models.captioner,
-            caption_prompt_version=context.models.caption_prompt_version,
-        )
+        indexer = build_indexer(context)
         result = await indexer.index(resolved_id)
         print(json.dumps(asdict(result), indent=2))
         return 0 if result.status == "ready" else 1

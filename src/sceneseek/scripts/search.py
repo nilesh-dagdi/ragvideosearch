@@ -8,9 +8,8 @@ import json
 from collections.abc import Sequence
 
 from sceneseek.config import get_settings
-from sceneseek.deps import build_context
+from sceneseek.deps import build_context, build_search_engine
 from sceneseek.pipeline.indexing import compute_index_version
-from sceneseek.pipeline.search import SearchEngine
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,15 +39,7 @@ async def _run(args: argparse.Namespace) -> int:
                 caption_prompt_version=context.models.caption_prompt_version,
             )
 
-        engine = SearchEngine(
-            settings,
-            metadata=context.metadata,
-            vectors=context.vectors,
-            image_embedder=context.models.image_embedder,
-            text_embedder=context.models.text_embedder,
-            reranker=context.models.reranker,
-            index_version=index_version,
-        )
+        engine = build_search_engine(context, index_version)
         hits = await engine.search(
             args.query,
             video_id=args.video_id,

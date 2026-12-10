@@ -111,6 +111,13 @@ class QdrantVectorStore:
     async def aclose(self) -> None:
         await self._client.close()
 
+    async def ping(self) -> bool:
+        try:
+            await self._client.get_collections()
+        except Exception:
+            return False
+        return True
+
     async def ensure_collections(
         self,
         *,
