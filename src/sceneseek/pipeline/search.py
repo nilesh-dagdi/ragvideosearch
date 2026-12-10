@@ -6,16 +6,21 @@ import asyncio
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
+import numpy as np
 import structlog
+from numpy.typing import NDArray
 
 from sceneseek.config import Settings
 from sceneseek.domain.errors import InvalidInputError, NotFoundError
-from sceneseek.domain.models import MatchedBy, SearchHit, SegmentFrames
+from sceneseek.domain.models import Caption, MatchedBy, SearchHit, SegmentFrames
 from sceneseek.ingest.frames import sample_segment_frames
 from sceneseek.models.base import ImageEmbedder, Reranker, TextEmbedder
-from sceneseek.store.metadata import MetadataStore
-from sceneseek.store.vector import QdrantVectorStore, SegmentHit
+from sceneseek.store.metadata import MetadataStore, SegmentRow
+from sceneseek.store.vector import FrameHit, QdrantVectorStore, SegmentHit
+
+SearchStrategy = Literal["fusion", "visual", "caption", "per_frame"]
 
 logger = structlog.get_logger(__name__)
 
@@ -101,6 +106,15 @@ def merge_hits(
     return merged
 
 
+def _caption_from_row(row: SegmentRow) -> Caption | None:
+    if not row.caption_json:
+        return None
+    try:
+        return Caption.model_validate_json(row.caption_json)
+    except ValueError:
+        return None
+
+
 class SearchEngine:
     def __init__(
         self,
@@ -134,6 +148,7 @@ class SearchEngine:
         video_id: str | None = None,
         top_k: int | None = None,
         rerank: bool | None = None,
+        strategy: SearchStrategy = "fusion",
     ) -> list[SearchHit]:
         normalized = normalize_query(query)
         started = time.perf_counter()
@@ -180,24 +195,38 @@ class SearchEngine:
                 index_version=version,
             ),
         )
-        if not fused:
+        if strategy == "per_frame":
+            base = await self._per_frame_candidates(
+                visual_query, limit=candidate_k, video_id=video_id, index_version=version
+            )
+            visual_hits = base
+            caption_hits = []
+        elif strategy == "visual":
+            base = visual_hits
+        elif strategy == "caption":
+            base = caption_hits
+        else:
+            base = fused
+
+        if not base:
             logger.info(
                 "search_completed",
                 video_id=video_id,
                 candidates=0,
                 results=0,
                 reranked=False,
+                strategy=strategy,
                 elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
             )
             return []
 
-        retrieval_norm = normalize_scores([hit.score for hit in fused])
+        retrieval_norm = normalize_scores([hit.score for hit in base])
         visual_scores = {hit.segment_id: hit.score for hit in visual_hits}
         caption_scores = {hit.segment_id: hit.score for hit in caption_hits}
 
         rerank_map: dict[str, float] = {}
         if use_rerank:
-            candidates = fused[: self._settings.search.rerank_k]
+            candidates = base[: self._settings.search.rerank_k]
             frames = await self._load_frames(candidates)
             indexed_frames = [
                 (position, frame) for position, frame in enumerate(frames) if frame is not None
@@ -211,7 +240,7 @@ class SearchEngine:
 
         weight = self._settings.search.rerank_weight
         hits: list[SearchHit] = []
-        for position, hit in enumerate(fused):
+        for position, hit in enumerate(base):
             final = retrieval_norm[position]
             explain = {
                 "fusion": hit.score,
@@ -219,10 +248,16 @@ class SearchEngine:
                 "visual": visual_scores.get(hit.segment_id, 0.0),
                 "caption": caption_scores.get(hit.segment_id, 0.0),
             }
-            matched_by: list[MatchedBy] = ["fusion"]
-            if hit.segment_id in visual_scores:
+            matched_by: list[MatchedBy]
+            if strategy == "fusion":
+                matched_by = ["fusion"]
+            elif strategy == "per_frame":
+                matched_by = ["visual"]
+            else:
+                matched_by = [strategy]
+            if strategy == "fusion" and hit.segment_id in visual_scores:
                 matched_by.append("visual")
-            if hit.segment_id in caption_scores:
+            if strategy == "fusion" and hit.segment_id in caption_scores:
                 matched_by.append("caption")
             if hit.segment_id in rerank_map:
                 final = (1.0 - weight) * final + weight * rerank_map[hit.segment_id]
@@ -254,12 +289,66 @@ class SearchEngine:
         logger.info(
             "search_completed",
             video_id=video_id,
-            candidates=len(fused),
+            candidates=len(base),
             results=len(results),
             reranked=bool(rerank_map),
+            strategy=strategy,
             elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
         )
         return results
+
+    async def _per_frame_candidates(
+        self,
+        visual_query: NDArray[np.float32],
+        *,
+        limit: int,
+        video_id: str | None,
+        index_version: str,
+    ) -> list[SegmentHit]:
+        frames_limit = limit * max(1, self._settings.segmentation.frames_per_segment)
+        frame_hits = await self._vectors.search_frames(
+            visual=visual_query,
+            limit=frames_limit,
+            video_id=video_id,
+            index_version=index_version,
+        )
+        if not frame_hits:
+            return []
+
+        best: dict[tuple[str, str], FrameHit] = {}
+        for frame_hit in frame_hits:
+            key = (frame_hit.video_id, frame_hit.segment_id)
+            current = best.get(key)
+            if current is None or frame_hit.score > current.score:
+                best[key] = frame_hit
+
+        video_ids = sorted({hit.video_id for hit in frame_hits})
+        rows_by_video = await asyncio.gather(
+            *(self._metadata.list_segments(video_id) for video_id in video_ids)
+        )
+        lookup: dict[tuple[str, int], SegmentRow] = {}
+        for vid, rows in zip(video_ids, rows_by_video, strict=True):
+            for row in rows:
+                lookup[(vid, row.idx)] = row
+
+        hits: list[SegmentHit] = []
+        for (vid, segment_id), frame_hit in best.items():
+            segment_row = lookup.get((vid, frame_hit.index))
+            if segment_row is None:
+                continue
+            hits.append(
+                SegmentHit(
+                    segment_id=segment_id,
+                    video_id=vid,
+                    index=segment_row.idx,
+                    start_s=segment_row.start_s,
+                    end_s=segment_row.end_s,
+                    score=frame_hit.score,
+                    caption=_caption_from_row(segment_row),
+                )
+            )
+        hits.sort(key=lambda item: -item.score)
+        return hits[:limit]
 
     async def _load_frames(self, hits: Sequence[SegmentHit]) -> list[SegmentFrames | None]:
         by_video: dict[str, list[SegmentHit]] = {}

@@ -1,3 +1,34 @@
-{
-  "videos": []
-}
+[
+  {
+    "name": "bbb_trailer",
+    "filename": "bbb_trailer.mov",
+    "url": "https://download.blender.org/peach/trailer/trailer_480p.mov",
+    "license": "CC BY 3.0",
+    "credit": "Big Buck Bunny trailer - Blender Foundation (Peach Open Movie)",
+    "duration_s": 32.995
+  },
+  {
+    "name": "sintel_trailer",
+    "filename": "sintel_trailer.mp4",
+    "url": "https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4",
+    "license": "CC BY 3.0",
+    "credit": "Sintel trailer - Blender Foundation (Durian Open Movie)",
+    "duration_s": 52.208
+  },
+  {
+    "name": "ed_teaser",
+    "filename": "elephantsdream_teaser.mp4",
+    "url": "https://download.blender.org/demo/movies/elephantsdream_teaser.mp4.zip",
+    "license": "CC BY 2.5",
+    "credit": "Elephants Dream teaser - Blender Foundation (Orange Open Movie)",
+    "duration_s": 75.25
+  },
+  {
+    "name": "internal_preview",
+    "filename": "internal-preview.mp4",
+    "url": "https://download.blender.org/demo/movies/internal-preview.mp4.zip",
+    "license": "CC BY 3.0",
+    "credit": "Internal preview - Blender Foundation",
+    "duration_s": 29.3
+  }
+]

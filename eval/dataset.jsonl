@@ -1,0 +1,33 @@
+{"id": "bbb-hill", "video": "bbb_trailer", "query": "a hole in a grassy hill with trees", "relevant": [[1.8, 6.2]]}
+{"id": "bbb-rabbit", "video": "bbb_trailer", "query": "a large white rabbit standing in a green field", "relevant": [[7.6, 10.4], [11.8, 16.2]]}
+{"id": "bbb-face", "video": "bbb_trailer", "query": "a dark close-up of a furry animal's face", "relevant": [[17.8, 22.2]]}
+{"id": "bbb-butterfly", "video": "bbb_trailer", "query": "a squirrel looking at a pink butterfly", "relevant": [[23.4, 26.0]]}
+{"id": "bbb-logo", "video": "bbb_trailer", "query": "the big buck bunny title logo", "relevant": [[25.6, 30.2]]}
+{"id": "bbb-coming", "video": "bbb_trailer", "query": "coming soon text on a white background", "relevant": [[29.8, 33.0]]}
+{"id": "sin-mountains", "video": "sintel_trailer", "query": "snowy mountains under a cloudy sky", "relevant": [[1.8, 7.2]]}
+{"id": "sin-staff", "video": "sintel_trailer", "query": "a woman walking through deep snow with a staff", "relevant": [[5.6, 10.0]]}
+{"id": "sin-old", "video": "sintel_trailer", "query": "an old man with a white beard and a headband", "relevant": [[11.6, 14.4]]}
+{"id": "sin-red", "video": "sintel_trailer", "query": "a young woman with short red hair", "relevant": [[13.4, 16.2], [21.6, 24.2], [29.6, 32.2]]}
+{"id": "sin-cave", "video": "sintel_trailer", "query": "a dark cave with stone walls", "relevant": [[17.0, 21.5]]}
+{"id": "sin-fire", "video": "sintel_trailer", "query": "a fire burning inside a ruined building", "relevant": [[20.8, 24.4]]}
+{"id": "sin-city", "video": "sintel_trailer", "query": "ruins of a city at sunset", "relevant": [[22.4, 26.6]]}
+{"id": "sin-dragon", "video": "sintel_trailer", "query": "a dragon flying across an orange sunset sky", "relevant": [[24.8, 30.2], [31.2, 36.0]]}
+{"id": "sin-sword", "video": "sintel_trailer", "query": "a woman holding a sword in the desert", "relevant": [[26.6, 31.2]]}
+{"id": "sin-hand", "video": "sintel_trailer", "query": "a hand reaching toward the sky", "relevant": [[31.4, 36.2]]}
+{"id": "sin-dunes", "video": "sintel_trailer", "query": "sand dunes in a desert", "relevant": [[34.8, 40.2]]}
+{"id": "ed-wires", "video": "ed_teaser", "query": "glowing orange wires tangled in darkness", "relevant": [[5.8, 17.4]]}
+{"id": "ed-shaft", "video": "ed_teaser", "query": "an elevator shaft with cables", "relevant": [[22.0, 29.2]]}
+{"id": "ed-spiral", "video": "ed_teaser", "query": "a spiral tunnel seen from above", "relevant": [[26.0, 32.4]]}
+{"id": "ed-corridor", "video": "ed_teaser", "query": "a man walking down a dark industrial corridor", "relevant": [[32.4, 37.6]]}
+{"id": "ed-robot", "video": "ed_teaser", "query": "a small robot with a glowing eye", "relevant": [[36.8, 39.4], [44.8, 52.2]]}
+{"id": "ed-machine", "video": "ed_teaser", "query": "a dark machine room with red light", "relevant": [[38.0, 45.0]]}
+{"id": "ed-tunnel", "video": "ed_teaser", "query": "an orange glowing tunnel", "relevant": [[51.8, 58.2]]}
+{"id": "ed-face", "video": "ed_teaser", "query": "a bald man's face lit by orange light", "relevant": [[57.4, 64.4], [63.8, 68.2]]}
+{"id": "ed-darkroom", "video": "ed_teaser", "query": "a bald man standing in a dark room", "relevant": [[57.4, 68.2]]}
+{"id": "int-mouse", "video": "internal_preview", "query": "a cartoon mouse with big round ears", "relevant": [[3.4, 10.6], [11.4, 29.2]]}
+{"id": "int-purple", "video": "internal_preview", "query": "a purple cartoon character", "relevant": [[10.4, 12.6]]}
+{"id": "int-ui", "video": "internal_preview", "query": "a 3D modeling interface with a green background", "relevant": [[12.4, 21.0]]}
+{"id": "int-star", "video": "internal_preview", "query": "a cartoon character with a star-shaped shadow", "relevant": [[16.8, 21.2]]}
+{"id": "int-green", "video": "internal_preview", "query": "a green screen behind a cartoon toy", "relevant": [[14.8, 29.2]]}
+{"id": "int-bronze", "video": "internal_preview", "query": "a bronze cartoon mouse standing on a checkerboard floor", "relevant": [[3.4, 8.8]]}
+{"id": "int-smile", "video": "internal_preview", "query": "a blue-green cartoon figure with a big smile", "relevant": [[22.8, 29.2]]}

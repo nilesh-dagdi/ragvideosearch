@@ -420,7 +420,7 @@ real clips via manifest.
 - [x] Phase 6: search pipeline
 - [x] Phase 7: clip cutter
 - [x] Phase 8: REST API
-- [ ] Phase 9: evaluation harness
+- [x] Phase 9: evaluation harness
 - [ ] Phase 10: performance, metrics, README
 
 **Rules:** one phase at a time; run `ruff`/`mypy`/`pytest` before finishing a

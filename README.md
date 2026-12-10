@@ -6,8 +6,9 @@ timestamps and playable `.mp4` cuts.
 
 ## Status
 
-Phases 0–8 complete (ingest, stores, indexing, search, clips, REST API). See
-`PROJECT_PLAN.md` for the remaining eval and hardening work.
+Phases 0–9 complete (ingest, stores, indexing, search, clips, REST API,
+evaluation harness). Remaining: performance and hardening (Phase 10). Results
+and caveats are in [`eval/README.md`](eval/README.md).
 
 ## Architecture (summary)
 
@@ -39,6 +40,17 @@ uv run sceneseek-index --video-id <id>
 uv run sceneseek-search "a red screen" --top-k 5
 uv run sceneseek-search "boy looks sad" --video-id <id> --no-rerank
 ```
+
+## Evaluation
+
+```powershell
+.\tasks.ps1 eval
+```
+
+Downloads the CC-licensed clips in `eval/videos.json` (Big Buck Bunny, Sintel,
+Elephants Dream, Blender preview) into `eval/media/`, indexes them into separate
+eval collections, and scores visual-only / caption-only / fusion / fusion+rerank
+and mean vs per-frame variants. Reports land in `eval/results/`.
 
 ## API
 

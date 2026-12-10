@@ -227,6 +227,7 @@ class Indexer:
                 video_id=video_id,
                 segments=len(batch),
                 error=str(exc),
+                exc_info=True,
             )
             return 0, len(batch)
 
