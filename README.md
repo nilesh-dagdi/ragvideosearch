@@ -33,6 +33,10 @@ All model inference runs on the `vaultstack` host over an SSH local-forward:
 uv run sceneseek-index path\to\clip.mp4
 # re-index an existing video (captions are served from the content cache)
 uv run sceneseek-index --video-id <id>
+
+# search (RRF fusion + optional VLM rerank + adjacent-clip merging)
+uv run sceneseek-search "a red screen" --top-k 5
+uv run sceneseek-search "boy looks sad" --video-id <id> --no-rerank
 ```
 
 ## Configuration

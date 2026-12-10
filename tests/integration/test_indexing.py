@@ -1,134 +1,18 @@
 from __future__ import annotations
 
-import uuid
-from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pytest
-from qdrant_client import AsyncQdrantClient
 
-from sceneseek.config import Settings, get_settings, load_settings
-from sceneseek.domain.models import Caption, SegmentFrames
-from sceneseek.ingest.probe import probe_video
-from sceneseek.models.fakes import FakeCaptioner, FakeImageEmbedder, FakeTextEmbedder
-from sceneseek.pipeline.indexing import Indexer
-from sceneseek.store.files import FileStore
-from sceneseek.store.metadata import MetadataStore, VideoRow
-from sceneseek.store.vector import QdrantVectorStore
-
-
-class CountingCaptioner:
-    def __init__(self, inner: FakeCaptioner) -> None:
-        self._inner = inner
-        self.calls = 0
-
-    async def caption(self, segments: Sequence[SegmentFrames]) -> list[Caption | None]:
-        self.calls += len(segments)
-        return await self._inner.caption(segments)
-
-
-@dataclass
-class Env:
-    settings: Settings
-    files: FileStore
-    metadata: MetadataStore
-    vectors: QdrantVectorStore
-    captioner: CountingCaptioner
-    indexer: Indexer
-    video_id: str
-
-
-async def _file_chunks(path: Path) -> AsyncIterator[bytes]:
-    with path.open("rb") as handle:
-        while chunk := handle.read(1 << 16):
-            yield chunk
-
-
-async def _make_env(
-    tmp_path: Path,
-    sample_video: Path,
-    *,
-    vector_mode: str = "mean",
-    max_failed_ratio: float = 0.2,
-    fail_indices: set[int] | None = None,
-) -> Env:
-    settings = load_settings(
-        paths={"data_dir": str(tmp_path)},
-        segmentation={"vector_mode": vector_mode},
-        index={"max_failed_ratio": max_failed_ratio},
-    )
-    settings.ensure_dirs()
-
-    base = get_settings()
-    client = AsyncQdrantClient(url=base.qdrant.url)
-    try:
-        await client.get_collections()
-    except Exception as exc:  # pragma: no cover - environment dependent
-        await client.close()
-        pytest.skip(f"qdrant not reachable: {exc}")
-
-    suffix = uuid.uuid4().hex[:8]
-    vectors = QdrantVectorStore(
-        base.qdrant.url,
-        segments_collection=f"segments_idx_{suffix}",
-        frames_collection=f"frames_idx_{suffix}",
-        client=client,
-    )
-    metadata = MetadataStore(settings.db_path)
-    files = FileStore(
-        settings.data_dir,
-        allowed_ext=settings.limits.allowed_ext,
-        max_bytes=settings.limits.max_upload_mb * 1024 * 1024,
-    )
-    stored = await files.save_video(_file_chunks(sample_video), sample_video.name)
-    meta = probe_video(stored.path, settings.clips.ffmpeg_dir)
-    video_id = stored.id
-    await metadata.add_video(
-        VideoRow(
-            id=video_id,
-            filename=sample_video.name,
-            path=files.relative(stored.path),
-            duration_s=meta.duration_s,
-            fps=meta.fps,
-            width=meta.width,
-            height=meta.height,
-        )
-    )
-    captioner = CountingCaptioner(FakeCaptioner(fail_indices=fail_indices))
-    indexer = Indexer(
-        settings,
-        metadata=metadata,
-        vectors=vectors,
-        files=files,
-        image_embedder=FakeImageEmbedder(dim=8),
-        text_embedder=FakeTextEmbedder(dim=4),
-        captioner=captioner,
-        caption_prompt_version="test-caption-v1",
-    )
-    return Env(
-        settings=settings,
-        files=files,
-        metadata=metadata,
-        vectors=vectors,
-        captioner=captioner,
-        indexer=indexer,
-        video_id=video_id,
-    )
-
-
-async def _cleanup(env: Env) -> None:
-    await env.vectors.delete_collections()
-    await env.vectors.aclose()
-    env.metadata.close()
+from tests.integration.index_env import cleanup_env, make_index_env
 
 
 @pytest.mark.asyncio
 async def test_index_is_idempotent_and_uses_caption_cache(
     tmp_path: Path, sample_video: Path
 ) -> None:
-    env = await _make_env(tmp_path, sample_video)
+    env = await make_index_env(tmp_path, sample_video)
     try:
         first = await env.indexer.index(env.video_id)
         assert first.status == "ready"
@@ -173,12 +57,12 @@ async def test_index_is_idempotent_and_uses_caption_cache(
             == first.segments_total
         )
     finally:
-        await _cleanup(env)
+        await cleanup_env(env)
 
 
 @pytest.mark.asyncio
 async def test_per_frame_mode_writes_frame_vectors(tmp_path: Path, sample_video: Path) -> None:
-    env = await _make_env(tmp_path, sample_video, vector_mode="per_frame")
+    env = await make_index_env(tmp_path, sample_video, vector_mode="per_frame")
     try:
         result = await env.indexer.index(env.video_id)
         assert result.status == "ready"
@@ -197,12 +81,12 @@ async def test_per_frame_mode_writes_frame_vectors(tmp_path: Path, sample_video:
         )
         assert len(hits) == 5
     finally:
-        await _cleanup(env)
+        await cleanup_env(env)
 
 
 @pytest.mark.asyncio
 async def test_failure_ratio_fails_video(tmp_path: Path, sample_video: Path) -> None:
-    env = await _make_env(tmp_path, sample_video, max_failed_ratio=0.0, fail_indices={0})
+    env = await make_index_env(tmp_path, sample_video, max_failed_ratio=0.0, fail_indices={0})
     try:
         result = await env.indexer.index(env.video_id)
         assert result.status == "failed"
@@ -220,4 +104,4 @@ async def test_failure_ratio_fails_video(tmp_path: Path, sample_video: Path) -> 
             == result.segments_done
         )
     finally:
-        await _cleanup(env)
+        await cleanup_env(env)

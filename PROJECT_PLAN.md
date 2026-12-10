@@ -417,7 +417,7 @@ real clips via manifest.
 - [x] Phase 3: model adapters + remote server + prompts
 - [x] Phase 4: storage
 - [x] Phase 5: indexing pipeline
-- [ ] Phase 6: search pipeline
+- [x] Phase 6: search pipeline
 - [ ] Phase 7: clip cutter
 - [ ] Phase 8: REST API (thin slice done)
 - [ ] Phase 9: evaluation harness

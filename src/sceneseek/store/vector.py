@@ -246,6 +246,26 @@ class QdrantVectorStore:
         )
         return [self._to_frame_hit(point) for point in response.points]
 
+    async def search_segments_by(
+        self,
+        *,
+        using: Literal["visual", "caption"],
+        vector: NDArray[np.float32],
+        limit: int,
+        video_id: str | None = None,
+        index_version: str | None = None,
+    ) -> list[SegmentHit]:
+        """Single-modality search, used for per-modality explain/matched_by."""
+        response = await self._client.query_points(
+            collection_name=self._segments,
+            query=vector.astype(np.float32).tolist(),
+            using=using,
+            limit=limit,
+            query_filter=_filter(video_id, index_version),
+            with_payload=True,
+        )
+        return [self._to_segment_hit(point) for point in response.points]
+
     @staticmethod
     def _to_segment_hit(point: models.ScoredPoint) -> SegmentHit:
         payload = point.payload or {}
