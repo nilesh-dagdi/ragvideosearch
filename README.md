@@ -28,6 +28,11 @@ All model inference runs on the `vaultstack` host over an SSH local-forward:
 .\tasks.ps1 health      # check Qdrant + model server + Ollama
 .\tasks.ps1 test        # run tests
 .\tasks.ps1 server      # run the API on :8000
+
+# index a local file (registers it, samples frames, captions, embeds, upserts)
+uv run sceneseek-index path\to\clip.mp4
+# re-index an existing video (captions are served from the content cache)
+uv run sceneseek-index --video-id <id>
 ```
 
 ## Configuration
@@ -39,5 +44,7 @@ prefixed `SCENESEEK_` using `__` for nesting (see `.env.example`).
 
 - Indexing throughput is bounded by serialized Ollama captioning (root-owned
   service, no sudo); it is measured and documented rather than assumed.
+  Measured on a 10 s / 3-segment clip: ~13.5 s cold, ~5.9 s re-index with the
+  caption cache warm (one 5-frame caption request per segment).
 - Embeddings always come from the unified remote model server so document and
   query vectors are consistent. `index_version` records the source.

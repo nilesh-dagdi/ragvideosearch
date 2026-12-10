@@ -6,10 +6,10 @@ tested.
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Sequence
 
 from sceneseek.config import SegmentationConfig
+from sceneseek.ids import segment_id as _segment_id
 
 Span = tuple[float, float]
 
@@ -127,4 +127,4 @@ def build_segments(
 
 def segment_id(video_id: str, index: int, index_version: str) -> str:
     """Deterministic point id for idempotent indexing."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{video_id}:{index}:{index_version}"))
+    return _segment_id(video_id, index, index_version)

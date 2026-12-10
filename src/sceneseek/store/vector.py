@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -13,20 +12,15 @@ from qdrant_client import AsyncQdrantClient, models
 
 from sceneseek.domain.errors import StorageError
 from sceneseek.domain.models import Caption
-
-_POINT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "sceneseek")
-
-
-def _point_id(name: str) -> str:
-    return str(uuid.uuid5(_POINT_NAMESPACE, name))
+from sceneseek.ids import frame_id, segment_id
 
 
 def segment_point_id(video_id: str, index: int, index_version: str) -> str:
-    return _point_id(f"segment:{video_id}:{index}:{index_version}")
+    return segment_id(video_id, index, index_version)
 
 
 def frame_point_id(segment_id: str, frame_ts: float, index_version: str) -> str:
-    return _point_id(f"frame:{segment_id}:{frame_ts:.6f}:{index_version}")
+    return frame_id(segment_id, frame_ts, index_version)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +147,7 @@ class QdrantVectorStore:
                 collection_name=collection,
                 field_name=field,
                 field_schema=models.PayloadSchemaType.KEYWORD,
-                wait=True,
+                wait=False,
             )
 
     async def upsert_segments(self, points: Sequence[SegmentPoint], *, wait: bool = True) -> None:

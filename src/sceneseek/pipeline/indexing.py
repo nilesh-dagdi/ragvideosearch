@@ -1,0 +1,303 @@
+"""Indexing pipeline: probe -> scenes -> segments -> frames -> captions -> vectors."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TypeVar
+
+import numpy as np
+import structlog
+
+from sceneseek.config import Settings
+from sceneseek.domain.errors import IndexingError, NotFoundError
+from sceneseek.domain.models import Caption, SegmentFrames, caption_text
+from sceneseek.ids import segment_id as make_segment_id
+from sceneseek.ingest.frames import sample_segment_frames
+from sceneseek.ingest.probe import probe_video
+from sceneseek.ingest.scenes import detect_scenes
+from sceneseek.ingest.segments import build_segments
+from sceneseek.models.base import Captioner, FloatMatrix, ImageEmbedder, TextEmbedder
+from sceneseek.models.vectors import l2_normalize
+from sceneseek.pipeline.cache import CaptionCache
+from sceneseek.store.files import FileStore
+from sceneseek.store.metadata import MetadataStore, SegmentRow
+from sceneseek.store.vector import FramePoint, QdrantVectorStore, SegmentPoint
+
+logger = structlog.get_logger(__name__)
+
+T = TypeVar("T")
+
+
+def _chunks(items: Sequence[T], size: int) -> list[Sequence[T]]:
+    return [items[start : start + size] for start in range(0, len(items), size)]
+
+
+def compute_index_version(settings: Settings, *, caption_prompt_version: str) -> str:
+    """Deterministic version hash covering models, prompts, and segmentation."""
+    payload = {
+        "schema": "index/v1",
+        "version_prefix": settings.index.version_prefix,
+        "image_embedder": settings.models.image_embedder,
+        "text_embedder": settings.models.text_embedder,
+        "caption_prompt": caption_prompt_version,
+        "segmentation": settings.segmentation.model_dump(mode="json"),
+        "max_image_side": settings.vlm.max_image_side,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    return f"{settings.index.version_prefix}-{digest}"
+
+
+@dataclass(frozen=True, slots=True)
+class IndexingResult:
+    video_id: str
+    index_version: str
+    status: str
+    segments_total: int
+    segments_done: int
+    segments_failed: int
+
+
+class Indexer:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        metadata: MetadataStore,
+        vectors: QdrantVectorStore,
+        files: FileStore,
+        image_embedder: ImageEmbedder,
+        text_embedder: TextEmbedder,
+        captioner: Captioner,
+        caption_prompt_version: str,
+    ) -> None:
+        self._settings = settings
+        self._metadata = metadata
+        self._vectors = vectors
+        self._files = files
+        self._image_embedder = image_embedder
+        self._text_embedder = text_embedder
+        self._captioner = captioner
+        self._caption_cache = CaptionCache(files, caption_prompt_version)
+        self.index_version = compute_index_version(
+            settings, caption_prompt_version=caption_prompt_version
+        )
+
+    def _resolve_path(self, stored: str) -> Path:
+        path = Path(stored)
+        if not path.is_absolute():
+            path = self._settings.data_dir / path
+        if not path.is_file():
+            raise IndexingError(f"video file not found: {path}")
+        return path
+
+    async def index(self, video_id: str) -> IndexingResult:
+        row = await self._metadata.get_video(video_id)
+        if row is None:
+            raise NotFoundError(f"video {video_id} not found")
+        path = self._resolve_path(row.path)
+
+        await self._metadata.update_video(
+            video_id,
+            status="processing",
+            error=None,
+            index_version=self.index_version,
+            segments_total=0,
+            segments_done=0,
+            segments_failed=0,
+            warnings=0,
+        )
+        started = time.perf_counter()
+        try:
+            meta = await asyncio.to_thread(probe_video, path, self._settings.clips.ffmpeg_dir)
+            raw_scenes = await asyncio.to_thread(detect_scenes, path, duration_s=meta.duration_s)
+            spans = build_segments(raw_scenes, meta.duration_s, self._settings.segmentation)
+            if not spans:
+                raise IndexingError("segmenter produced no segments")
+            specs = [(index, start, end) for index, (start, end) in enumerate(spans)]
+            sampled = await asyncio.to_thread(
+                sample_segment_frames,
+                path,
+                specs,
+                video_id=video_id,
+                frames_per_segment=self._settings.segmentation.frames_per_segment,
+                max_image_side=self._settings.vlm.max_image_side,
+            )
+            if not sampled:
+                raise IndexingError("frame sampler produced no segments")
+
+            total = len(sampled)
+            await self._metadata.update_video(video_id, segments_total=total)
+            await self._vectors.ensure_collections(
+                visual_dim=self._image_embedder.dim,
+                text_dim=self._text_embedder.dim,
+            )
+
+            done = 0
+            failed = 0
+            for batch in _chunks(sampled, self._settings.index.chunk_segments):
+                batch_done, batch_failed = await self._process_batch(video_id, batch)
+                done += batch_done
+                failed += batch_failed
+                await self._metadata.update_video(
+                    video_id, segments_done=done, segments_failed=failed
+                )
+
+            elapsed = time.perf_counter() - started
+            ratio = failed / total
+            if ratio > self._settings.index.max_failed_ratio:
+                error = f"{failed}/{total} segments failed (> max ratio)"
+                await self._metadata.update_video(
+                    video_id, status="failed", error=error, warnings=failed
+                )
+                status = "failed"
+            else:
+                await self._metadata.update_video(
+                    video_id, status="ready", error=None, warnings=failed
+                )
+                status = "ready"
+
+            logger.info(
+                "indexing_completed",
+                video_id=video_id,
+                index_version=self.index_version,
+                segments_total=total,
+                segments_done=done,
+                segments_failed=failed,
+                duration_s=meta.duration_s,
+                elapsed_s=round(elapsed, 2),
+                status=status,
+            )
+            return IndexingResult(
+                video_id=video_id,
+                index_version=self.index_version,
+                status=status,
+                segments_total=total,
+                segments_done=done,
+                segments_failed=failed,
+            )
+        except Exception as exc:
+            await self._metadata.update_video(video_id, status="failed", error=str(exc)[:500])
+            logger.exception("indexing_failed", video_id=video_id, error=str(exc))
+            raise
+
+    async def _process_batch(
+        self, video_id: str, batch: Sequence[SegmentFrames]
+    ) -> tuple[int, int]:
+        try:
+            cached = await asyncio.gather(*(self._caption_cache.get(seg) for seg in batch))
+            captions: dict[int, Caption] = {
+                seg.index: caption
+                for seg, caption in zip(batch, cached, strict=True)
+                if caption is not None
+            }
+            missing = [seg for seg, caption in zip(batch, cached, strict=True) if caption is None]
+            if missing:
+                fresh = await self._captioner.caption(missing)
+                for segment, caption in zip(missing, fresh, strict=True):
+                    if caption is None:
+                        continue
+                    captions[segment.index] = caption
+                    await self._caption_cache.put(segment, caption)
+
+            valid = [
+                (segment, captions[segment.index])
+                for segment in batch
+                if segment.index in captions and segment.frames
+            ]
+            failed = len(batch) - len(valid)
+            if not valid:
+                return 0, failed
+
+            segment_points, frame_points, rows = await self._build(video_id, valid)
+            if frame_points:
+                await self._vectors.upsert_frames(frame_points)
+            await self._vectors.upsert_segments(segment_points)
+            await self._metadata.upsert_segments(rows)
+            return len(valid), failed
+        except Exception as exc:
+            logger.warning(
+                "index_chunk_failed",
+                video_id=video_id,
+                segments=len(batch),
+                error=str(exc),
+            )
+            return 0, len(batch)
+
+    async def _build(
+        self, video_id: str, valid: Sequence[tuple[SegmentFrames, Caption]]
+    ) -> tuple[list[SegmentPoint], list[FramePoint], list[SegmentRow]]:
+        images = [frame.image_jpeg for segment, _ in valid for frame in segment.frames]
+        image_matrix = await self._embed_images(images)
+        texts = [caption_text(caption) for _, caption in valid]
+        caption_matrix = await self._embed_texts(texts)
+
+        mode = self._settings.segmentation.vector_mode
+        segment_points: list[SegmentPoint] = []
+        frame_points: list[FramePoint] = []
+        rows: list[SegmentRow] = []
+        cursor = 0
+        for position, (segment, caption) in enumerate(valid):
+            count = len(segment.frames)
+            frame_vectors = image_matrix[cursor : cursor + count]
+            cursor += count
+            mean = l2_normalize(frame_vectors.mean(axis=0, keepdims=True))[0]
+            sid = make_segment_id(video_id, segment.index, self.index_version)
+            segment_points.append(
+                SegmentPoint(
+                    video_id=video_id,
+                    segment_id=sid,
+                    index=segment.index,
+                    start_s=segment.start_s,
+                    end_s=segment.end_s,
+                    index_version=self.index_version,
+                    vector_mode=mode,
+                    caption=caption,
+                    caption_text=texts[position],
+                    visual=mean,
+                    caption_vector=caption_matrix[position],
+                )
+            )
+            rows.append(
+                SegmentRow(
+                    id=sid,
+                    video_id=video_id,
+                    idx=segment.index,
+                    start_s=segment.start_s,
+                    end_s=segment.end_s,
+                    caption_json=caption.model_dump_json(),
+                )
+            )
+            if mode == "per_frame":
+                for frame, vector in zip(segment.frames, frame_vectors, strict=True):
+                    frame_points.append(
+                        FramePoint(
+                            video_id=video_id,
+                            segment_id=sid,
+                            index=segment.index,
+                            frame_ts=frame.timestamp_s,
+                            index_version=self.index_version,
+                            visual=vector,
+                        )
+                    )
+        return segment_points, frame_points, rows
+
+    async def _embed_images(self, images: Sequence[bytes]) -> FloatMatrix:
+        batches = _chunks(list(images), self._settings.embed_server.batch_size)
+        matrices = [await self._image_embedder.embed_images(batch) for batch in batches]
+        if not matrices:
+            return np.zeros((0, self._image_embedder.dim), dtype=np.float32)
+        return np.vstack(matrices).astype(np.float32)
+
+    async def _embed_texts(self, texts: Sequence[str]) -> FloatMatrix:
+        batches = _chunks(list(texts), self._settings.embed_server.batch_size)
+        matrices = [await self._text_embedder.embed(batch) for batch in batches]
+        if not matrices:
+            return np.zeros((0, self._text_embedder.dim), dtype=np.float32)
+        return np.vstack(matrices).astype(np.float32)
