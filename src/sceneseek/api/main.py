@@ -6,11 +6,14 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.responses import RedirectResponse, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
 
 from sceneseek.api.deps import IndexRunner
 from sceneseek.api.errors import install_error_handlers
@@ -23,6 +26,8 @@ from sceneseek.metrics import observe_http
 from sceneseek.worker.tasks import index_with_context, requeue_stuck_jobs
 
 logger = structlog.get_logger("sceneseek.api")
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def create_app(
@@ -96,10 +101,11 @@ def create_app(
     app.include_router(search.router)
     app.include_router(clips.router)
     app.include_router(health.router)
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.get("/", include_in_schema=False)
-    async def root() -> RedirectResponse:
-        return RedirectResponse(url="/docs")
+    async def root() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> Response:

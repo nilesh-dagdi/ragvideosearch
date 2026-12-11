@@ -119,6 +119,19 @@ inference hosts serialize requests (one Ollama service without
 grows with queue depth. Reaching the 10-concurrent targets needs concurrent
 model serving on `vaultstack`, which is out of scope for the local codebase.
 
+## Web UI
+
+Open `http://127.0.0.1:8000/` after starting the server (or `run_all.py`).
+The single-page UI has two tabs:
+
+- **Library** — drag-and-drop one or more videos, watch `queued → processing →
+  ready` progress, and delete videos.
+- **Ask** — type a natural-language question (optionally scoped to one video,
+  with an opt-in VLM rerank toggle) and get ranked clips with inline playback
+  and download links.
+
+The API docs remain available at `/docs`.
+
 ## Configuration
 
 Defaults live in `configs/default.yaml`. Override with environment variables

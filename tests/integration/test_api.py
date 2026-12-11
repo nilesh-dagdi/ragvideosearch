@@ -261,10 +261,14 @@ async def test_upload_rejects_invalid_video(api: ApiEnv) -> None:
     assert api.calls == []
 
 
-async def test_root_redirects_to_docs(api: ApiEnv) -> None:
-    response = await api.client.get("/")
-    assert response.status_code in (307, 308)
-    assert response.headers["location"] == "/docs"
+async def test_ui_is_served(api: ApiEnv) -> None:
+    index = await api.client.get("/")
+    assert index.status_code == 200
+    assert "text/html" in index.headers["content-type"]
+    assert "SceneSeek" in index.text
+
+    script = await api.client.get("/static/app.js")
+    assert script.status_code == 200
 
     favicon = await api.client.get("/favicon.ico")
     assert favicon.status_code == 204

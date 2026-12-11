@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SceneSeek</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">SceneSeek</div>
+      <nav class="tabs">
+        <button class="tab active" data-tab="library">Library</button>
+        <button class="tab" data-tab="ask">Ask</button>
+      </nav>
+      <a class="docs" href="/docs" target="_blank" rel="noreferrer">API docs</a>
+    </header>
+
+    <main>
+      <section id="tab-library" class="panel active">
+        <div class="dropzone" id="dropzone">
+          <input id="file-input" type="file" accept=".mp4,.mov,.mkv,.webm,.avi,video/*" multiple hidden />
+          <p><strong>Drop videos here</strong> or <button class="link" id="browse" type="button">browse</button></p>
+          <p class="hint">mp4 · mov · mkv · webm · avi</p>
+        </div>
+
+        <div id="upload-queue" class="queue"></div>
+
+        <div class="section-head">
+          <h2>Videos</h2>
+          <button id="refresh" class="ghost" type="button">Refresh</button>
+        </div>
+        <div id="video-list" class="video-list">
+          <p class="muted">No videos yet.</p>
+        </div>
+      </section>
+
+      <section id="tab-ask" class="panel">
+        <form id="ask-form" class="ask">
+          <input
+            id="query"
+            type="text"
+            placeholder="Ask: e.g. a boy crying in the rain"
+            autocomplete="off"
+            required
+          />
+          <select id="video-filter" aria-label="Video filter">
+            <option value="">All videos</option>
+          </select>
+          <select id="top-k" aria-label="Result count">
+            <option value="5">5 results</option>
+            <option value="10" selected>10 results</option>
+            <option value="20">20 results</option>
+          </select>
+          <label class="toggle"><input type="checkbox" id="rerank" /> Rerank</label>
+          <button type="submit" id="ask-button">Ask</button>
+        </form>
+
+        <div id="ask-status" class="status-line"></div>
+        <div id="results" class="results"></div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status"></div>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
