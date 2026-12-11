@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Request
+from starlette.responses import Response
 
 from sceneseek.api.deps import get_context
 from sceneseek.api.schemas import HealthResponse
+from sceneseek.metrics import metrics_response
 from sceneseek.models.http import RemoteHttpClient
 from sceneseek.pipeline.indexing import compute_index_version
 
 router = APIRouter(tags=["health"])
+
+
+@router.get("/metrics", include_in_schema=False)
+async def metrics() -> Response:
+    return metrics_response()
 
 
 async def _check(client: RemoteHttpClient, path: str) -> bool:

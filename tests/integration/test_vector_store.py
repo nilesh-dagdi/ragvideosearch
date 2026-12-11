@@ -46,7 +46,7 @@ def _array(values: list[float]) -> NDArray[np.float32]:
 async def store() -> AsyncIterator[QdrantVectorStore]:
     settings = get_settings()
     suffix = uuid.uuid4().hex[:8]
-    client = AsyncQdrantClient(url=settings.qdrant.url)
+    client = AsyncQdrantClient(url=settings.qdrant.url, timeout=30)
     try:
         await client.get_collections()
     except Exception as exc:  # pragma: no cover - environment dependent

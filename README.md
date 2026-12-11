@@ -6,9 +6,9 @@ timestamps and playable `.mp4` cuts.
 
 ## Status
 
-Phases 0–9 complete (ingest, stores, indexing, search, clips, REST API,
-evaluation harness). Remaining: performance and hardening (Phase 10). Results
-and caveats are in [`eval/README.md`](eval/README.md).
+Phases 0–10 complete (ingest, stores, indexing, search, clips, REST API,
+evaluation harness, performance/hardening). Results and caveats are in
+[`eval/README.md`](eval/README.md).
 
 ## Architecture (summary)
 
@@ -39,6 +39,9 @@ uv run sceneseek-index --video-id <id>
 # search (RRF fusion + optional VLM rerank + adjacent-clip merging)
 uv run sceneseek-search "a red screen" --top-k 5
 uv run sceneseek-search "boy looks sad" --video-id <id> --no-rerank
+
+# benchmark search latency at a given concurrency (prints a markdown table)
+uv run sceneseek-bench --video-id <id> --concurrency 10 --mode both
 ```
 
 ## Evaluation
@@ -77,6 +80,39 @@ carries an `X-Request-ID` header (client-supplied values are echoed).
 | POST | `/search` | `{query, video_id?, top_k?, rerank?}` → ranked segments |
 | GET | `/clips/{id}?start=&end=` | MP4 cut (supports HTTP Range) |
 | GET | `/health` | Qdrant, embed server, Ollama, active index version |
+| GET | `/metrics` | Prometheus exposition (HTTP, search, index, clip metrics) |
+
+## Observability
+
+- **Metrics** — `GET /metrics` exposes counters/histograms for HTTP requests,
+  search (`sceneseek_search_seconds{rerank}`), indexing
+  (`sceneseek_index_seconds`, `sceneseek_index_segments_total`), active jobs and
+  clip renders (`sceneseek_clips_total{cached}`).
+- **Logs** — structured JSON with `request_id` bound via middleware; indexing
+  emits per-chunk progress and failure reason.
+- **Lifecycle** — indexing runs as tracked asyncio tasks; in-flight jobs are
+  cancelled on shutdown and re-queued, and jobs older than
+  `index.requeue_stale_s` are re-queued at startup. `index.timeout_s` fails
+  hung jobs instead of leaving them `processing` forever.
+
+## Benchmark
+
+`uv run sceneseek-bench` runs N queries at a target concurrency against an
+indexed video and reports p50/p95/max. Measured on this setup (1 indexed clip,
+10 queries, tunnel warm, `rerank_k=3`):
+
+| rerank | concurrency | n | p50 | p95 | max | target |
+|---|---|---|---|---|---|---|
+| off | 1 | 10 | 238 ms | 453 ms | 583 ms | PASS (<500 ms) |
+| on | 1 | 10 | 1817 ms | 2256 ms | 2388 ms | PASS (<4 s) |
+| off | 10 | 10 | 1090 ms | 1343 ms | 1362 ms | FAIL (<500 ms) |
+| on | 10 | 10 | 11520 ms | 17318 ms | 17981 ms | FAIL (<4 s) |
+
+Single-request latency meets the targets. At 10-way concurrency the remote
+inference hosts serialize requests (one Ollama service without
+`OLLAMA_NUM_PARALLEL`; SigLIP/BGE-M3 served from a single GPU worker), so p95
+grows with queue depth. Reaching the 10-concurrent targets needs concurrent
+model serving on `vaultstack`, which is out of scope for the local codebase.
 
 ## Configuration
 

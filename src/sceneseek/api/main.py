@@ -14,11 +14,13 @@ from starlette.responses import Response
 
 from sceneseek.api.deps import IndexRunner
 from sceneseek.api.errors import install_error_handlers
+from sceneseek.api.jobs import JobScheduler
 from sceneseek.api.routes import clips, health, search, videos
 from sceneseek.config import Settings
 from sceneseek.deps import AppContext, build_context
 from sceneseek.logging import configure_logging, set_correlation_id
-from sceneseek.worker.tasks import index_with_context
+from sceneseek.metrics import observe_http
+from sceneseek.worker.tasks import index_with_context, requeue_stuck_jobs
 
 logger = structlog.get_logger("sceneseek.api")
 
@@ -39,9 +41,15 @@ def create_app(
             owns_context = True
         app.state.context = resolved
         app.state.index_runner = index_runner or index_with_context
+        scheduler = JobScheduler()
+        app.state.scheduler = scheduler
         try:
+            requeued = await requeue_stuck_jobs(resolved)
+            for video_id in requeued:
+                scheduler.schedule(resolved, video_id, app.state.index_runner)
             yield
         finally:
+            await scheduler.shutdown()
             if owns_context:
                 await resolved.aclose()
 
@@ -68,7 +76,10 @@ def create_app(
             logger.exception("http_request_failed", method=request.method, path=request.url.path)
             structlog.contextvars.clear_contextvars()
             raise
-        elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+        elapsed = time.perf_counter() - started
+        elapsed_ms = round(elapsed * 1000, 1)
+        route = request.scope.get("route")
+        path_label = getattr(route, "path", None) or "unmatched"
         logger.info(
             "http_request",
             method=request.method,
@@ -76,6 +87,7 @@ def create_app(
             status=response.status_code,
             elapsed_ms=elapsed_ms,
         )
+        observe_http(request.method, path_label, response.status_code, elapsed)
         response.headers["X-Request-ID"] = request_id
         structlog.contextvars.clear_contextvars()
         return response

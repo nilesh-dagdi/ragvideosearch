@@ -39,11 +39,13 @@ index:
   version_prefix: v1
   max_failed_ratio: 0.2
   chunk_segments: 32
+  timeout_s: 1800
+  requeue_stale_s: 600
 
 search:
   candidate_k: 30
   rerank: true
-  rerank_k: 10
+  rerank_k: 3
   rerank_weight: 0.6
   min_score: 0.0
   merge_gap_s: 1.0
@@ -66,3 +68,4 @@ qdrant:
   url: http://127.0.0.1:6333
   collection: segments
   frames_collection: frames
+  timeout_s: 30.0

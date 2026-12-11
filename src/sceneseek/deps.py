@@ -41,6 +41,7 @@ async def build_context(settings: Settings | None = None) -> AppContext:
         segments_collection=resolved.qdrant.collection,
         frames_collection=resolved.qdrant.frames_collection,
         api_key=resolved.qdrant.api_key,
+        timeout_s=resolved.qdrant.timeout_s,
     )
     models = build_models(resolved)
     return AppContext(

@@ -5,11 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, BackgroundTasks, File, Request, Response, UploadFile, status
+from fastapi import APIRouter, File, Request, Response, UploadFile, status
 
-from sceneseek.api.deps import IndexRunner, get_context, get_index_runner
+from sceneseek.api.deps import get_context, get_scheduler
 from sceneseek.api.schemas import VideoCreateResponse, VideoOut
-from sceneseek.deps import AppContext
 from sceneseek.domain.errors import NotFoundError, UnsupportedMediaError
 from sceneseek.ingest.probe import probe_video
 from sceneseek.store.metadata import VideoRow
@@ -22,14 +21,9 @@ async def _read_upload(upload: UploadFile) -> AsyncIterator[bytes]:
         yield chunk
 
 
-async def _run_index(context: AppContext, video_id: str, runner: IndexRunner) -> None:
-    await runner(context, video_id)
-
-
 @router.post("/videos", status_code=status.HTTP_202_ACCEPTED, response_model=VideoCreateResponse)
 async def upload_video(
     request: Request,
-    background: BackgroundTasks,
     file: UploadFile = File(...),
 ) -> VideoCreateResponse:
     context = get_context(request)
@@ -59,7 +53,7 @@ async def upload_video(
         status="queued",
     )
     await context.metadata.add_video(row)
-    background.add_task(_run_index, context, row.id, get_index_runner(request))
+    get_scheduler(request).schedule(context, row.id, request.app.state.index_runner)
     return VideoCreateResponse(video_id=row.id)
 
 

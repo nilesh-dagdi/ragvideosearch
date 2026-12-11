@@ -99,12 +99,14 @@ class IndexConfig(_Section):
     version_prefix: str = "v1"
     max_failed_ratio: float = Field(default=0.2, ge=0, le=1)
     chunk_segments: int = Field(default=32, ge=1)
+    timeout_s: float = Field(default=1800.0, gt=0)
+    requeue_stale_s: float = Field(default=600.0, gt=0)
 
 
 class SearchConfig(_Section):
     candidate_k: int = Field(default=30, ge=1)
     rerank: bool = True
-    rerank_k: int = Field(default=10, ge=1)
+    rerank_k: int = Field(default=3, ge=1)
     rerank_weight: float = Field(default=0.6, ge=0, le=1)
     min_score: float = 0.0
     merge_gap_s: float = Field(default=1.0, ge=0)
@@ -131,6 +133,7 @@ class QdrantConfig(_Section):
     api_key: str | None = None
     collection: str = "segments"
     frames_collection: str = "frames"
+    timeout_s: float = 30.0
 
 
 class Settings(BaseSettings):

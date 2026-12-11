@@ -71,7 +71,7 @@ async def make_index_env(
     settings.ensure_dirs()
 
     base = get_settings()
-    client = AsyncQdrantClient(url=base.qdrant.url)
+    client = AsyncQdrantClient(url=base.qdrant.url, timeout=30)
     try:
         await client.get_collections()
     except Exception as exc:  # pragma: no cover - environment dependent

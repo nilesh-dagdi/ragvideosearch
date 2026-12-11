@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 
 from sceneseek.api.deps import get_context
 from sceneseek.clips.cutter import ClipCutter
+from sceneseek.metrics import observe_clip
 
 router = APIRouter(tags=["clips"])
 
@@ -23,6 +24,7 @@ async def get_clip(
     context = get_context(request)
     cutter = ClipCutter(context.settings, files=context.files, metadata=context.metadata)
     result = await cutter.cut(video_id, start, end)
+    observe_clip(result.cached)
     return FileResponse(
         result.path,
         media_type="video/mp4",

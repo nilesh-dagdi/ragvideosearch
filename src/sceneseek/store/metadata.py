@@ -35,6 +35,7 @@ class VideoRow(SQLModel, table=True):
     status: str = "queued"
     error: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     index_version: str | None = None
     segments_total: int = 0
     segments_done: int = 0
@@ -74,6 +75,8 @@ _UPDATABLE_VIDEO_FIELDS = {
     "warnings",
 }
 
+_STUCK_STATUSES = ("queued", "processing", "reindexing")
+
 
 class MetadataStore:
     def __init__(self, db_path: Path) -> None:
@@ -83,8 +86,19 @@ class MetadataStore:
             connect_args={"check_same_thread": False, "timeout": 30},
         )
         SQLModel.metadata.create_all(self._engine)
+        self._migrate()
         with self._engine.begin() as connection:
             connection.execute(text("PRAGMA journal_mode=WAL"))
+
+    def _migrate(self) -> None:
+        """Apply additive migrations that ``create_all`` cannot handle."""
+        with self._engine.begin() as connection:
+            columns = {row[1] for row in connection.execute(text("PRAGMA table_info(videos)"))}
+            if "updated_at" not in columns:
+                connection.execute(text("ALTER TABLE videos ADD COLUMN updated_at DATETIME"))
+                connection.execute(
+                    text("UPDATE videos SET updated_at = created_at WHERE updated_at IS NULL")
+                )
 
     def close(self) -> None:
         self._engine.dispose()
@@ -132,9 +146,20 @@ class MetadataStore:
                 raise NotFoundError(f"video {video_id} not found")
             for key, value in fields.items():
                 setattr(row, key, value)
+            row.updated_at = datetime.now(UTC)
             session.add(row)
             session.commit()
             return row
+
+    async def list_stuck_videos(self, before: datetime) -> list[VideoRow]:
+        return await self._run(self._list_stuck_videos, before)
+
+    def _list_stuck_videos(self, before: datetime) -> list[VideoRow]:
+        with self._session() as session:
+            rows = session.exec(
+                select(VideoRow).where(cast(Any, VideoRow.status).in_(_STUCK_STATUSES))
+            ).all()
+            return [row for row in rows if (row.updated_at or row.created_at) < before]
 
     async def delete_video(self, video_id: str) -> bool:
         return await self._run(self._delete_video, video_id)

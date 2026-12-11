@@ -102,9 +102,10 @@ class QdrantVectorStore:
         segments_collection: str = "segments",
         frames_collection: str = "frames",
         api_key: str | None = None,
+        timeout_s: float = 30.0,
         client: AsyncQdrantClient | None = None,
     ) -> None:
-        self._client = client or AsyncQdrantClient(url=url, api_key=api_key)
+        self._client = client or AsyncQdrantClient(url=url, api_key=api_key, timeout=int(timeout_s))
         self._segments = segments_collection
         self._frames = frames_collection
 

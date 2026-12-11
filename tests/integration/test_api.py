@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -125,6 +126,11 @@ async def _upload(env: ApiEnv, sample_video: Path) -> str:
     assert response.status_code == 202, response.text
     video_id = response.json()["video_id"]
     assert response.json()["status"] == "queued"
+    for _ in range(200):
+        row = await env.context.metadata.get_video(video_id)
+        if row is not None and row.status == "ready":
+            break
+        await asyncio.sleep(0.01)
     return video_id
 
 
@@ -261,6 +267,16 @@ async def test_request_id_header_is_echoed_or_generated(api: ApiEnv) -> None:
 
     generated = await api.client.get("/health")
     assert generated.headers["x-request-id"]
+
+
+async def test_metrics_endpoint_exposes_prometheus_text(api: ApiEnv) -> None:
+    await api.client.get("/health")
+    response = await api.client.get("/metrics")
+    assert response.status_code == 200
+    assert "text/plain" in response.headers["content-type"]
+    body = response.text
+    assert "sceneseek_http_requests_total" in body
+    assert 'path="/health"' in body
 
 
 def _dummy(sequence: Sequence[float] | None = None) -> NDArray[np.float32]:

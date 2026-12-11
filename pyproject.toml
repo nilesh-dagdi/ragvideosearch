@@ -47,6 +47,7 @@ dev = [
 [project.scripts]
 sceneseek-index = "sceneseek.scripts.index_video:main"
 sceneseek-search = "sceneseek.scripts.search:main"
+sceneseek-bench = "sceneseek.scripts.bench_search:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sceneseek"]

@@ -16,6 +16,7 @@ from sceneseek.config import Settings
 from sceneseek.domain.errors import InvalidInputError, NotFoundError
 from sceneseek.domain.models import Caption, MatchedBy, SearchHit, SegmentFrames
 from sceneseek.ingest.frames import sample_segment_frames
+from sceneseek.metrics import observe_search
 from sceneseek.models.base import ImageEmbedder, Reranker, TextEmbedder
 from sceneseek.store.metadata import MetadataStore, SegmentRow
 from sceneseek.store.vector import FrameHit, QdrantVectorStore, SegmentHit
@@ -218,6 +219,7 @@ class SearchEngine:
                 strategy=strategy,
                 elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
             )
+            observe_search(use_rerank, time.perf_counter() - started, 0)
             return []
 
         retrieval_norm = normalize_scores([hit.score for hit in base])
@@ -295,6 +297,7 @@ class SearchEngine:
             strategy=strategy,
             elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
         )
+        observe_search(use_rerank, time.perf_counter() - started, len(results))
         return results
 
     async def _per_frame_candidates(
