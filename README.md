@@ -31,6 +31,11 @@ All model inference runs on the `vaultstack` host over an SSH local-forward:
 .\tasks.ps1 test        # run tests
 .\tasks.ps1 server      # run the API on :8000
 
+# start everything local in one command (Qdrant + tunnel + API; Ctrl+C stops API)
+uv run python scripts/run_all.py
+# include a remote model-server deploy/restart (slow on first run)
+uv run python scripts/run_all.py --deploy
+
 # index a local file (registers it, samples frames, captions, embeds, upserts)
 uv run sceneseek-index path\to\clip.mp4
 # re-index an existing video (captions are served from the content cache)
