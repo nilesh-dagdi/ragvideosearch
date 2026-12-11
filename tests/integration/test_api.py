@@ -261,6 +261,15 @@ async def test_upload_rejects_invalid_video(api: ApiEnv) -> None:
     assert api.calls == []
 
 
+async def test_root_redirects_to_docs(api: ApiEnv) -> None:
+    response = await api.client.get("/")
+    assert response.status_code in (307, 308)
+    assert response.headers["location"] == "/docs"
+
+    favicon = await api.client.get("/favicon.ico")
+    assert favicon.status_code == 204
+
+
 async def test_request_id_header_is_echoed_or_generated(api: ApiEnv) -> None:
     response = await api.client.get("/health", headers={"x-request-id": "abc123"})
     assert response.headers["x-request-id"] == "abc123"
