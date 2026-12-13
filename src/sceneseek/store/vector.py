@@ -68,6 +68,31 @@ class FrameHit:
     score: float
 
 
+@dataclass(frozen=True, slots=True)
+class SpeechPoint:
+    video_id: str
+    chunk_id: str
+    index: int
+    start_s: float
+    end_s: float
+    index_version: str
+    text: str
+    lang: str
+    vector: NDArray[np.float32]
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechHit:
+    chunk_id: str
+    video_id: str
+    index: int
+    start_s: float
+    end_s: float
+    text: str
+    lang: str
+    score: float
+
+
 def _caption_from_payload(payload: dict[str, Any]) -> Caption | None:
     raw = payload.get("caption_json")
     if not isinstance(raw, str) or not raw:
@@ -101,6 +126,7 @@ class QdrantVectorStore:
         *,
         segments_collection: str = "segments",
         frames_collection: str = "frames",
+        speech_collection: str = "speech",
         api_key: str | None = None,
         timeout_s: float = 30.0,
         client: AsyncQdrantClient | None = None,
@@ -108,6 +134,7 @@ class QdrantVectorStore:
         self._client = client or AsyncQdrantClient(url=url, api_key=api_key, timeout=int(timeout_s))
         self._segments = segments_collection
         self._frames = frames_collection
+        self._speech = speech_collection
 
     async def aclose(self) -> None:
         await self._client.close()
@@ -124,9 +151,25 @@ class QdrantVectorStore:
         *,
         visual_dim: int,
         text_dim: int,
+        include_speech: bool = False,
     ) -> None:
         await self._ensure_segments(visual_dim, text_dim)
         await self._ensure_frames(visual_dim)
+        if include_speech:
+            await self._ensure_speech(text_dim)
+
+    async def ensure_speech(self, *, text_dim: int) -> None:
+        await self._ensure_speech(text_dim)
+
+    async def _ensure_speech(self, text_dim: int) -> None:
+        if not await self._client.collection_exists(self._speech):
+            await self._client.create_collection(
+                collection_name=self._speech,
+                vectors_config={
+                    "text": models.VectorParams(size=text_dim, distance=models.Distance.COSINE)
+                },
+            )
+        await self._create_indexes(self._speech)
 
     async def _ensure_segments(self, visual_dim: int, text_dim: int) -> None:
         if not await self._client.collection_exists(self._segments):
@@ -202,6 +245,78 @@ class QdrantVectorStore:
             for point in points
         ]
         await self._client.upsert(collection_name=self._frames, points=structs, wait=wait)
+
+    async def upsert_speech(self, points: Sequence[SpeechPoint], *, wait: bool = True) -> None:
+        if not points:
+            return
+        structs = [
+            models.PointStruct(
+                id=point.chunk_id,
+                vector={"text": point.vector.astype(np.float32).tolist()},
+                payload={
+                    "video_id": point.video_id,
+                    "chunk_id": point.chunk_id,
+                    "index": point.index,
+                    "start_s": point.start_s,
+                    "end_s": point.end_s,
+                    "index_version": point.index_version,
+                    "text": point.text,
+                    "lang": point.lang,
+                },
+            )
+            for point in points
+        ]
+        await self._client.upsert(collection_name=self._speech, points=structs, wait=wait)
+
+    async def search_speech(
+        self,
+        *,
+        vector: NDArray[np.float32],
+        limit: int,
+        video_id: str | None = None,
+        index_version: str | None = None,
+    ) -> list[SpeechHit]:
+        if not await self._client.collection_exists(self._speech):
+            return []
+        response = await self._client.query_points(
+            collection_name=self._speech,
+            query=vector.astype(np.float32).tolist(),
+            using="text",
+            limit=limit,
+            query_filter=_filter(video_id, index_version),
+            with_payload=True,
+        )
+        hits: list[SpeechHit] = []
+        for point in response.points:
+            payload = point.payload or {}
+            hits.append(
+                SpeechHit(
+                    chunk_id=str(payload.get("chunk_id", "")),
+                    video_id=str(payload.get("video_id", "")),
+                    index=int(payload.get("index", 0)),
+                    start_s=float(payload.get("start_s", 0.0)),
+                    end_s=float(payload.get("end_s", 0.0)),
+                    text=str(payload.get("text", "")),
+                    lang=str(payload.get("lang", "")),
+                    score=float(point.score),
+                )
+            )
+        return hits
+
+    async def count_speech(
+        self,
+        *,
+        video_id: str | None = None,
+        index_version: str | None = None,
+    ) -> int:
+        if not await self._client.collection_exists(self._speech):
+            return 0
+        result = await self._client.count(
+            collection_name=self._speech,
+            count_filter=_filter(video_id, index_version),
+            exact=True,
+        )
+        return int(result.count)
 
     async def search_segments(
         self,
@@ -300,7 +415,7 @@ class QdrantVectorStore:
 
     async def delete_video(self, video_id: str, *, wait: bool = True) -> None:
         selector = models.FilterSelector(filter=_filter(video_id, None) or models.Filter())
-        for collection in (self._segments, self._frames):
+        for collection in (self._segments, self._frames, self._speech):
             if await self._client.collection_exists(collection):
                 await self._client.delete(
                     collection_name=collection,
@@ -335,7 +450,7 @@ class QdrantVectorStore:
         return int(result.count)
 
     async def delete_collections(self) -> None:
-        for collection in (self._segments, self._frames):
+        for collection in (self._segments, self._frames, self._speech):
             if await self._client.collection_exists(collection):
                 await self._client.delete_collection(collection)
 

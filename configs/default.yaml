@@ -30,6 +30,24 @@ vlm:
   retries: 3
   keep_alive: 30m
 
+asr:
+  enabled: true
+  base_url: http://127.0.0.1:11436
+  model: large-v3
+  compute_type: int8_float16
+  language: null
+  vad_filter: true
+  word_timestamps: true
+  beam_size: 5
+  timeout_s: 1800
+  retries: 0
+  sample_rate: 16000
+  chunk_target_s: 5.0
+  chunk_max_s: 8.0
+  chunk_min_pause_s: 0.4
+  boundary_pad_s: 1.5
+  transliterate: true
+
 models:
   image_embedder: google/siglip2-base-patch16-224
   text_embedder: BAAI/bge-m3
@@ -54,6 +72,11 @@ search:
   merge_gap_s: 1.0
   max_clip_s: 15.0
   query_expansion: false
+  speech_enabled: true
+  speech_weight: 1.0
+  speech_min_score: 0.5
+  auto_speech_routing: true
+  lexical_candidates: 20
 
 clips:
   pad_s: 0.5
@@ -71,4 +94,5 @@ qdrant:
   url: http://127.0.0.1:6333
   collection: segments
   frames_collection: frames
+  speech_collection: speech
   timeout_s: 30.0

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -21,18 +22,28 @@ from sceneseek.domain.errors import (
     ModelUnavailableError,
     NotFoundError,
 )
-from sceneseek.domain.models import Caption, SegmentFrames, caption_text
+from sceneseek.domain.models import Caption, SegmentFrames, VideoMeta, caption_text
 from sceneseek.ids import segment_id as make_segment_id
+from sceneseek.ids import speech_chunk_id as make_speech_chunk_id
+from sceneseek.ingest.audio import audio_hash, extract_audio_wav, read_wav_bytes
 from sceneseek.ingest.frames import sample_segment_frames
 from sceneseek.ingest.probe import probe_video
 from sceneseek.ingest.scenes import detect_scenes
 from sceneseek.ingest.segments import build_segments
-from sceneseek.models.base import Captioner, FloatMatrix, ImageEmbedder, TextEmbedder
+from sceneseek.models.base import Captioner, FloatMatrix, ImageEmbedder, TextEmbedder, Transcriber
+from sceneseek.models.http import RemoteHttpClient
+from sceneseek.models.preflight import asr_available
 from sceneseek.models.vectors import l2_normalize
-from sceneseek.pipeline.cache import CaptionCache
+from sceneseek.pipeline.cache import CaptionCache, TranscriptCache
+from sceneseek.pipeline.speech import build_chunks
 from sceneseek.store.files import FileStore
 from sceneseek.store.metadata import MetadataStore, SegmentRow
-from sceneseek.store.vector import FramePoint, QdrantVectorStore, SegmentPoint
+from sceneseek.store.vector import (
+    FramePoint,
+    QdrantVectorStore,
+    SegmentPoint,
+    SpeechPoint,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -59,6 +70,28 @@ def compute_index_version(settings: Settings, *, caption_prompt_version: str) ->
     return f"{settings.index.version_prefix}-{digest}"
 
 
+def compute_speech_version(settings: Settings) -> str:
+    """Deterministic version for the speech index (independent of visual)."""
+    payload = {
+        "schema": "speech/v1",
+        "prefix": settings.index.version_prefix,
+        "model": settings.asr.model,
+        "compute_type": settings.asr.compute_type,
+        "language": settings.asr.language,
+        "vad": settings.asr.vad_filter,
+        "word_timestamps": settings.asr.word_timestamps,
+        "beam_size": settings.asr.beam_size,
+        "transliterate": settings.asr.transliterate,
+        "chunk_target_s": settings.asr.chunk_target_s,
+        "chunk_max_s": settings.asr.chunk_max_s,
+        "chunk_min_pause_s": settings.asr.chunk_min_pause_s,
+        "text_embedder": settings.models.text_embedder,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    return f"sp-{settings.index.version_prefix}-{digest}"
+
+
 @dataclass(frozen=True, slots=True)
 class IndexingResult:
     video_id: str
@@ -81,6 +114,8 @@ class Indexer:
         text_embedder: TextEmbedder,
         captioner: Captioner,
         caption_prompt_version: str,
+        transcriber: Transcriber | None = None,
+        asr_client: RemoteHttpClient | None = None,
     ) -> None:
         self._settings = settings
         self._metadata = metadata
@@ -90,6 +125,11 @@ class Indexer:
         self._text_embedder = text_embedder
         self._captioner = captioner
         self._caption_cache = CaptionCache(files, caption_prompt_version)
+        self._transcriber = transcriber
+        self._asr_client = asr_client
+        self._transcript_cache = (
+            TranscriptCache(files, transcriber.model_version) if transcriber is not None else None
+        )
         self.index_version = compute_index_version(
             settings, caption_prompt_version=caption_prompt_version
         )
@@ -182,6 +222,9 @@ class Indexer:
                 )
                 status = "ready"
 
+            await self._index_speech(video_id, path, meta)
+
+            elapsed = time.perf_counter() - started
             logger.info(
                 "indexing_completed",
                 video_id=video_id,
@@ -231,6 +274,129 @@ class Indexer:
         finally:
             if not task.done():
                 task.cancel()
+
+    async def _await_heartbeat(self, job_video_id: str, stage: str, awaitable: Awaitable[T]) -> T:
+        started = time.perf_counter()
+        task = asyncio.ensure_future(awaitable)
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=30.0)
+                if done:
+                    return task.result()
+                logger.info(
+                    "index_heartbeat",
+                    video_id=job_video_id,
+                    stage=stage,
+                    elapsed_s=round(time.perf_counter() - started, 1),
+                )
+        finally:
+            if not task.done():
+                task.cancel()
+
+    async def _index_speech(self, video_id: str, path: Path, meta: VideoMeta) -> None:
+        """Run ASR and populate the speech index. Never fails the visual job."""
+        asr = self._settings.asr
+        if not asr.enabled or self._transcriber is None:
+            return
+        if not await asr_available(self._settings, self._asr_client):
+            await self._metadata.update_video(
+                video_id,
+                speech_status="unavailable",
+                speech_version=compute_speech_version(self._settings),
+                speech_error="ASR server not ready",
+            )
+            return
+        if not meta.has_audio:
+            await self._metadata.update_video(video_id, speech_status="none", speech_error=None)
+            return
+        version = compute_speech_version(self._settings)
+        wav_path = self._settings.data_dir / "tmp" / f"{video_id}.wav"
+        wav_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            await self._run_stage(
+                video_id,
+                "audio_extract",
+                extract_audio_wav,
+                path,
+                wav_path,
+                ffmpeg_dir=self._settings.clips.ffmpeg_dir,
+                sample_rate=asr.sample_rate,
+            )
+            data = await asyncio.to_thread(read_wav_bytes, wav_path)
+            digest = audio_hash(data)
+            transcript = None
+            if self._transcript_cache is not None:
+                transcript = await self._transcript_cache.get(digest)
+            if transcript is None:
+                transcript = await self._await_heartbeat(
+                    video_id, "asr", self._transcriber.transcribe(data)
+                )
+                if self._transcript_cache is not None:
+                    await self._transcript_cache.put(digest, transcript)
+            chunks = build_chunks(list(transcript.words), asr)
+            if not chunks:
+                await self._metadata.update_video(
+                    video_id,
+                    speech_status="none",
+                    speech_version=version,
+                    speech_chunks=0,
+                    speech_words=len(transcript.words),
+                    speech_error=None,
+                    audio_hash=digest,
+                )
+                return
+            matrix = await self._embed_texts([chunk.text for chunk in chunks])
+            await self._vectors.ensure_speech(text_dim=self._text_embedder.dim)
+            points = [
+                SpeechPoint(
+                    video_id=video_id,
+                    chunk_id=make_speech_chunk_id(video_id, chunk.idx, version),
+                    index=chunk.idx,
+                    start_s=chunk.start_s,
+                    end_s=chunk.end_s,
+                    index_version=version,
+                    text=chunk.text,
+                    lang=chunk.lang,
+                    vector=matrix[position],
+                )
+                for position, chunk in enumerate(chunks)
+            ]
+            await self._vectors.upsert_speech(points)
+            await self._metadata.replace_speech(
+                video_id,
+                list(transcript.words),
+                list(chunks),
+                audio_hash=digest,
+                index_version=version,
+            )
+            await self._metadata.update_video(
+                video_id,
+                speech_status="ready",
+                speech_version=version,
+                speech_chunks=len(chunks),
+                speech_words=len(transcript.words),
+                speech_error=None,
+                audio_hash=digest,
+            )
+            logger.info(
+                "asr_indexed",
+                video_id=video_id,
+                speech_version=version,
+                words=len(transcript.words),
+                chunks=len(chunks),
+                language=transcript.language,
+            )
+        except Exception as exc:
+            logger.warning("asr_indexing_failed", video_id=video_id, error=str(exc)[:300])
+            with contextlib.suppress(Exception):
+                await self._metadata.update_video(
+                    video_id,
+                    speech_status="failed",
+                    speech_version=version,
+                    speech_error=str(exc)[:500],
+                )
+        finally:
+            wav_path.unlink(missing_ok=True)
 
     async def _process_batch(
         self, video_id: str, batch: Sequence[SegmentFrames]

@@ -43,6 +43,7 @@ async def index_with_context(context: AppContext, video_id: str) -> IndexingResu
         context.settings,
         vlm_client=context.models.vlm_client,
         embed_client=context.models.embed_client,
+        asr_client=getattr(context.models, "asr_client", None),
     )
     timeout_s = context.settings.index.timeout_s
     if timeout_s <= 0:

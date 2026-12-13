@@ -67,7 +67,7 @@ class StubMetadata:
 
 
 def _engine() -> SearchEngine:
-    settings = load_settings(search={"rerank": False})
+    settings = load_settings(search={"rerank": False, "speech_enabled": False})
     return SearchEngine(
         settings,
         metadata=StubMetadata(),  # type: ignore[arg-type]

@@ -64,9 +64,7 @@ def _ensure_loaded() -> None:
             from transformers import AutoModel, AutoProcessor
 
             processor = AutoProcessor.from_pretrained(SIGLIP_ID)
-            siglip = (
-                AutoModel.from_pretrained(SIGLIP_ID, torch_dtype=DTYPE).to(DEVICE).eval()
-            )
+            siglip = AutoModel.from_pretrained(SIGLIP_ID, torch_dtype=DTYPE).to(DEVICE).eval()
             siglip_dim = int(getattr(siglip.config, "projection_dim", 0) or 768)
 
             LOG.info("loading BGE-M3 model %s on %s", BGE_ID, DEVICE)

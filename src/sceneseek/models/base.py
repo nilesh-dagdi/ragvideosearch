@@ -12,7 +12,7 @@ from typing import Protocol, runtime_checkable
 import numpy as np
 from numpy.typing import NDArray
 
-from sceneseek.domain.models import Caption, SegmentFrames
+from sceneseek.domain.models import Caption, SegmentFrames, Transcript
 
 FloatMatrix = NDArray[np.float32]
 
@@ -60,4 +60,18 @@ class Reranker(Protocol):
 
     async def score(self, query: str, items: Sequence[SegmentFrames]) -> list[float]:
         """Return a relevance score in [0, 1] per item."""
+        ...
+
+
+@runtime_checkable
+class Transcriber(Protocol):
+    """Speech-to-text with word-level timestamps (faster-whisper on vaultstack)."""
+
+    @property
+    def model_version(self) -> str:
+        """Stable identifier for the ASR backend (model + variant)."""
+        ...
+
+    async def transcribe(self, wav: bytes, *, prefer_lang: str | None = None) -> Transcript:
+        """Transcribe a 16 kHz mono PCM WAV; word timestamps + language."""
         ...

@@ -3,7 +3,7 @@
 param(
     [string]$SshHost = "vaultstackai",
     [string]$SshUser = "nilesh",
-    [int[]]$LocalPorts = @(11434, 11435),
+    [int[]]$LocalPorts = @(11434, 11435, 11436),
     [int]$WaitSeconds = 45
 )
 
@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 $pidFile = Join-Path $dataDir "tunnel.pid"
 
 function Test-Endpoints {
-    foreach ($port in $LocalPorts) {
+    foreach ($port in @(11434, 11435)) {
         try {
             if ($port -eq 11434) {
                 Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/tags" -TimeoutSec 2 | Out-Null

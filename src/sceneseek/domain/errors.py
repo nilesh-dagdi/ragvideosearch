@@ -59,6 +59,10 @@ class IndexingError(SceneSeekError):
     pass
 
 
+class AsrError(SceneSeekError):
+    """Speech transcription failed; the video stays visually searchable."""
+
+
 class ClipCutError(SceneSeekError):
     pass
 

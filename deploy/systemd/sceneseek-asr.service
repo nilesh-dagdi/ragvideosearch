@@ -1,0 +1,20 @@
+[Unit]
+Description=SceneSeek ASR server (faster-whisper large-v3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/sceneseek/app/deploy/asr_server
+Environment=DEVICE=cuda
+Environment=ASR_MODEL=large-v3
+Environment=ASR_COMPUTE=int8_float16
+# CTranslate2 needs CUDA 12 runtime wheels on the library path (host is CUDA 13).
+Environment=LD_LIBRARY_PATH=%h/asr-venv/lib/python3.12/site-packages/nvidia/cublas/lib:%h/asr-venv/lib/python3.12/site-packages/nvidia/cudnn/lib
+TimeoutStartSec=1800
+ExecStart=%h/asr-venv/bin/python -m uvicorn server:app --host 127.0.0.1 --port 11436
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -261,6 +261,17 @@ function renderResults(hits) {
       ]
         .filter(Boolean)
         .join(" · ");
+      const transcript = hit.transcript
+        ? `<blockquote class="transcript">🔊 "${esc(hit.transcript)}"</blockquote>`
+        : "";
+      const spoken = (hit.matched_words || [])
+        .map((word) => `<span class="chip speech">${esc(word)}</span>`)
+        .join("");
+      const summary = caption.summary
+        ? `<p class="summary">${esc(caption.summary)}</p>`
+        : transcript
+          ? `<p class="summary muted">Spoken moment (visual caption unavailable)</p>`
+          : `<p class="summary">${esc("(no caption)")}</p>`;
       return `
         <article class="result-card">
           <video controls preload="none" src="${url}"></video>
@@ -270,7 +281,9 @@ function renderResults(hits) {
               <span class="score">score ${Number(hit.score).toFixed(3)}</span>
               <div class="chips">${chips}</div>
             </div>
-            <p class="summary">${esc(caption.summary || "(no caption)")}</p>
+            ${summary}
+            ${transcript}
+            ${spoken ? `<div class="chips">${spoken}</div>` : ""}
             ${tags ? `<div class="chips">${tags}</div>` : ""}
             ${meta ? `<div class="caption-meta">${meta}</div>` : ""}
             <div class="actions">

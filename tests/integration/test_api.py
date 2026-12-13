@@ -38,6 +38,12 @@ class FakeVectors:
     async def search_frames(self, **_: Any) -> list[Any]:
         return []
 
+    async def search_speech(self, **_: Any) -> list[Any]:
+        return []
+
+    async def count_speech(self, **_: Any) -> int:
+        return 0
+
     async def delete_video(self, video_id: str) -> None:
         self.deleted.append(video_id)
 

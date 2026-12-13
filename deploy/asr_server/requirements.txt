@@ -1,0 +1,9 @@
+# Installed into a SEPARATE ~/asr-venv on vaultstack (isolated from embed-venv).
+# The CUDA 12 runtime wheels are required because CTranslate2 links against
+# libcublas.so.12 / libcudnn.so.9 even though the host toolkit is CUDA 13.
+fastapi
+uvicorn
+numpy
+faster-whisper
+nvidia-cublas-cu12
+nvidia-cudnn-cu12

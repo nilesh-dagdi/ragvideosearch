@@ -13,7 +13,7 @@ from collections.abc import Sequence
 import numpy as np
 from numpy.typing import NDArray
 
-from sceneseek.domain.models import Caption, Person, SegmentFrames
+from sceneseek.domain.models import Caption, Person, SegmentFrames, Transcript, Word
 from sceneseek.models.base import FloatMatrix
 
 
@@ -140,3 +140,36 @@ class FakeReranker:
             digest = hashlib.sha256(f"{query}|{item.video_id}|{item.index}".encode()).digest()
             scores.append(digest[0] / 255.0)
         return scores
+
+
+class FakeTranscriber:
+    """Deterministic ASR fake; words derived from the audio bytes hash."""
+
+    def __init__(self, *, language: str = "en", words: Sequence[str] | None = None) -> None:
+        self._language = language
+        self._words = list(words) if words is not None else ["hello", "there", "friend"]
+        self.calls = 0
+
+    @property
+    def model_version(self) -> str:
+        return "fake-asr-v1"
+
+    async def transcribe(self, wav: bytes, *, prefer_lang: str | None = None) -> Transcript:
+        self.calls += 1
+        words = [
+            Word(
+                idx=index,
+                text=text,
+                start_s=index * 0.5,
+                end_s=index * 0.5 + 0.4,
+                confidence=0.9,
+                lang=prefer_lang or self._language,
+            )
+            for index, text in enumerate(self._words)
+        ]
+        return Transcript(
+            language=prefer_lang or self._language,
+            language_probability=0.95,
+            duration_s=0.4 + 0.5 * max(0, len(words) - 1),
+            words=words,
+        )

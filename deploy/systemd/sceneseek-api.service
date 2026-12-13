@@ -1,0 +1,15 @@
+[Unit]
+Description=SceneSeek API + indexing orchestration
+After=network-online.target sceneseek-embed.service sceneseek-asr.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/sceneseek/app
+EnvironmentFile=%h/sceneseek/app/.env
+ExecStart=%h/sceneseek/app/.venv/bin/python -m uvicorn sceneseek.api.main:app --host 127.0.0.1 --port 8100
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

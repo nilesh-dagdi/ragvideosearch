@@ -36,12 +36,14 @@ def _context(metadata: FakeMetadata, *, timeout_s: float = 1800.0) -> Any:
     index = SimpleNamespace(timeout_s=timeout_s, requeue_stale_s=600.0)
     vlm = SimpleNamespace(model="qwen2.5vl:7b", base_url="http://vlm")
     embed_server = SimpleNamespace(base_url="http://embed")
-    settings = SimpleNamespace(index=index, vlm=vlm, embed_server=embed_server)
+    asr = SimpleNamespace(enabled=False, base_url="http://asr")
+    settings = SimpleNamespace(index=index, vlm=vlm, embed_server=embed_server, asr=asr)
     models = SimpleNamespace(
         vlm_client=FakeJson({"models": [{"name": "qwen2.5vl:7b"}]}),
         embed_client=FakeJson(
             {"status": "ok", "models": {"siglip": {"loaded": True}, "bge": {"loaded": True}}}
         ),
+        asr_client=None,
     )
     return SimpleNamespace(settings=settings, metadata=metadata, models=models)
 

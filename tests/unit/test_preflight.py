@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from sceneseek.domain.errors import ModelUnavailableError
-from sceneseek.models.preflight import ensure_models_ready
+from sceneseek.models.preflight import asr_available, ensure_models_ready
 
 _EMBED_OK = {
     "status": "ok",
@@ -31,7 +31,19 @@ def _settings() -> Any:
     return SimpleNamespace(
         vlm=SimpleNamespace(model="qwen2.5vl:7b", base_url="http://vlm"),
         embed_server=SimpleNamespace(base_url="http://embed"),
+        asr=SimpleNamespace(enabled=False, base_url="http://asr"),
     )
+
+
+def _asr_settings() -> Any:
+    return SimpleNamespace(
+        vlm=SimpleNamespace(model="qwen2.5vl:7b", base_url="http://vlm"),
+        embed_server=SimpleNamespace(base_url="http://embed"),
+        asr=SimpleNamespace(enabled=True, base_url="http://asr"),
+    )
+
+
+_ASR_LOADED = {"status": "ok", "loaded": True, "model": "large-v3"}
 
 
 async def _run(vlm: Any, embed: Any) -> None:
@@ -66,3 +78,40 @@ async def test_preflight_rejects_unloaded_embedders() -> None:
 async def test_preflight_rejects_unreachable_vlm() -> None:
     with pytest.raises(ModelUnavailableError, match="unreachable"):
         await _run(FakeJson(error=RuntimeError("connection refused")), FakeJson(_EMBED_OK))
+
+
+@pytest.mark.asyncio
+async def test_preflight_asr_ignored_when_enabled_but_unavailable() -> None:
+    # ASR is optional: ensure_models_ready must not raise even if the ASR client
+    # is missing or the model is not loaded (visual indexing still proceeds).
+    await ensure_models_ready(
+        _asr_settings(),
+        vlm_client=FakeJson({"models": [{"name": "qwen2.5vl:7b"}]}),
+        embed_client=FakeJson(_EMBED_OK),
+        asr_client=None,
+    )
+    await ensure_models_ready(
+        _asr_settings(),
+        vlm_client=FakeJson({"models": [{"name": "qwen2.5vl:7b"}]}),
+        embed_client=FakeJson(_EMBED_OK),
+        asr_client=FakeJson({"status": "ok", "loaded": False}),
+    )
+
+
+@pytest.mark.asyncio
+async def test_asr_available_true_when_loaded() -> None:
+    assert await asr_available(_asr_settings(), FakeJson(_ASR_LOADED)) is True
+
+
+@pytest.mark.asyncio
+async def test_asr_available_false_when_disabled_or_missing() -> None:
+    assert await asr_available(_settings(), FakeJson(_ASR_LOADED)) is False
+    assert await asr_available(_asr_settings(), None) is False
+
+
+@pytest.mark.asyncio
+async def test_asr_available_false_when_unloaded_or_unreachable() -> None:
+    assert (
+        await asr_available(_asr_settings(), FakeJson({"status": "ok", "loaded": False})) is False
+    )
+    assert await asr_available(_asr_settings(), FakeJson(error=RuntimeError("refused"))) is False

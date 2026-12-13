@@ -12,7 +12,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 VideoStatus = Literal["queued", "processing", "ready", "failed", "reindexing"]
-MatchedBy = Literal["visual", "caption", "fusion", "rerank"]
+MatchedBy = Literal["visual", "caption", "fusion", "rerank", "speech"]
 
 
 class Person(BaseModel):
@@ -78,6 +78,7 @@ class VideoMeta(BaseModel):
     height: int = Field(gt=0)
     codec: str = ""
     nb_frames: int | None = None
+    has_audio: bool = False
 
 
 class Segment(BaseModel):
@@ -112,6 +113,96 @@ class SearchHit(BaseModel):
     caption: Caption | None = None
     matched_by: list[MatchedBy] = Field(default_factory=list)
     explain: dict[str, float] = Field(default_factory=dict)
+    transcript: str | None = None
+    matched_words: list[str] = Field(default_factory=list)
+
+
+class Word(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idx: int = Field(ge=0)
+    text: str
+    start_s: float = Field(ge=0)
+    end_s: float = Field(ge=0)
+    confidence: float = Field(default=0.0, ge=0, le=1)
+    lang: str = ""
+
+
+class SpeechChunk(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idx: int = Field(ge=0)
+    start_s: float = Field(ge=0)
+    end_s: float = Field(gt=0)
+    text: str
+    lang: str = ""
+    translit: str = ""
+
+
+class Transcript(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    language: str = ""
+    language_probability: float = Field(default=0.0, ge=0, le=1)
+    duration_s: float = Field(default=0.0, ge=0)
+    words: list[Word] = Field(default_factory=list)
+    segments: list[SpeechChunk] = Field(default_factory=list)
+    audio_hash: str = ""
+    model: str = ""
+
+    @classmethod
+    def from_asr_payload(cls, payload: dict[str, object]) -> Transcript:
+        words: list[Word] = []
+        for index, word in enumerate(_as_list(payload.get("words"))):
+            if not isinstance(word, dict):
+                continue
+            words.append(
+                Word(
+                    idx=index,
+                    text=str(word.get("word", "")).strip(),
+                    start_s=_as_float(word.get("start")),
+                    end_s=_as_float(word.get("end")),
+                    confidence=_as_float(word.get("confidence")),
+                    lang=str(word.get("lang", payload.get("language", ""))),
+                )
+            )
+        segments: list[SpeechChunk] = []
+        for index, segment in enumerate(_as_list(payload.get("segments"))):
+            if not isinstance(segment, dict):
+                continue
+            segments.append(
+                SpeechChunk(
+                    idx=index,
+                    start_s=_as_float(segment.get("start")),
+                    end_s=_as_float(segment.get("end")),
+                    text=str(segment.get("text", "")).strip(),
+                    lang=str(segment.get("lang", payload.get("language", ""))),
+                )
+            )
+        return cls(
+            language=str(payload.get("language", "")),
+            language_probability=_as_float(payload.get("language_probability")),
+            duration_s=_as_float(payload.get("duration_s")),
+            words=words,
+            segments=segments,
+            audio_hash=str(payload.get("audio_hash", "")),
+            model=str(payload.get("model", "")),
+        )
+
+
+def _as_list(value: object) -> list[object]:
+    return list(value) if isinstance(value, list) else []
+
+
+def _as_float(value: object, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float, str)):
+        try:
+            return float(value)
+        except ValueError:
+            return default
+    return default
 
 
 @dataclass(frozen=True, slots=True)

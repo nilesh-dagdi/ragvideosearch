@@ -28,6 +28,8 @@ dependencies = [
   "numpy>=1.26",
   "python-multipart>=0.0.9",
   "prometheus-client>=0.20",
+  "rapidfuzz>=3.14.7",
+  "indic-transliteration>=2.0",
 ]
 
 [project.optional-dependencies]
@@ -79,7 +81,14 @@ files = ["src/sceneseek"]
 exclude = ["deploy/", "eval/", "scripts/"]
 
 [[tool.mypy.overrides]]
-module = ["scenedetect.*", "av.*", "qdrant_client.*", "sqlmodel.*", "structlog.*"]
+module = [
+  "scenedetect.*",
+  "av.*",
+  "qdrant_client.*",
+  "sqlmodel.*",
+  "structlog.*",
+  "indic_transliteration.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

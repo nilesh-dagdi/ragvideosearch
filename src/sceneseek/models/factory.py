@@ -15,6 +15,7 @@ from sceneseek.models.prompts import (
     prompt_version,
 )
 from sceneseek.models.siglip import RemoteSiglipEmbedder
+from sceneseek.models.transcribe import RemoteTranscriber
 
 
 @dataclass
@@ -27,10 +28,14 @@ class ModelBundle:
     vlm_client: RemoteHttpClient
     caption_prompt_version: str
     rerank_prompt_version: str
+    asr_client: RemoteHttpClient | None = None
+    transcriber: RemoteTranscriber | None = None
 
     async def aclose(self) -> None:
         await self.embed_client.aclose()
         await self.vlm_client.aclose()
+        if self.asr_client is not None:
+            await self.asr_client.aclose()
 
 
 def build_models(settings: Settings) -> ModelBundle:
@@ -55,6 +60,19 @@ def build_models(settings: Settings) -> ModelBundle:
         concurrency=settings.vlm.concurrency,
         keep_alive=settings.vlm.keep_alive,
     )
+    asr_client: RemoteHttpClient | None = None
+    transcriber: RemoteTranscriber | None = None
+    if settings.asr.enabled:
+        asr_client = RemoteHttpClient(
+            settings.asr.base_url,
+            timeout_s=settings.asr.timeout_s,
+            attempts=settings.asr.retries + 1,
+        )
+        transcriber = RemoteTranscriber(
+            asr_client,
+            model=settings.asr.model,
+            prefer_lang=settings.asr.language,
+        )
     return ModelBundle(
         image_embedder=image_embedder,
         text_embedder=text_embedder,
@@ -64,4 +82,6 @@ def build_models(settings: Settings) -> ModelBundle:
         vlm_client=vlm_client,
         caption_prompt_version=prompt_version(CAPTION_PROMPT),
         rerank_prompt_version=prompt_version(RERANK_PROMPT),
+        asr_client=asr_client,
+        transcriber=transcriber,
     )

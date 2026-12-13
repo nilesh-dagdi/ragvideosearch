@@ -11,7 +11,7 @@ from sceneseek.api.deps import get_context
 from sceneseek.api.schemas import HealthResponse
 from sceneseek.metrics import metrics_response
 from sceneseek.models.http import RemoteHttpClient
-from sceneseek.models.preflight import embed_health_ready, vlm_models_from_tags
+from sceneseek.models.preflight import asr_health_ready, embed_health_ready, vlm_models_from_tags
 from sceneseek.pipeline.indexing import compute_index_version
 
 router = APIRouter(tags=["health"])
@@ -39,16 +39,29 @@ async def health(request: Request) -> HealthResponse:
     ollama = tags is not None
     vlm_model = context.settings.vlm.model
     vlm_model_present = tags is not None and vlm_model in vlm_models_from_tags(tags)
+    asr_enabled = context.settings.asr.enabled
+    asr_client = getattr(context.models, "asr_client", None)
+    asr_health = (
+        await _get(asr_client, "/health") if (asr_enabled and asr_client is not None) else None
+    )
+    asr = asr_health is not None
+    asr_model = context.settings.asr.model if asr_enabled else None
+    asr_model_present = asr_health is not None and asr_health_ready(asr_health)
     index_version = compute_index_version(
         context.settings,
         caption_prompt_version=context.models.caption_prompt_version,
     )
+    status_ok = qdrant and embed_server and vlm_model_present
     return HealthResponse(
-        status="ok" if qdrant and embed_server and vlm_model_present else "degraded",
+        status="ok" if status_ok else "degraded",
         qdrant=qdrant,
         embed_server=embed_server,
         ollama=ollama,
         vlm_model=vlm_model,
         vlm_model_present=vlm_model_present,
+        asr_enabled=asr_enabled,
+        asr=asr,
+        asr_model=asr_model,
+        asr_model_present=asr_model_present,
         index_version=index_version,
     )

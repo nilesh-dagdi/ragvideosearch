@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
+import structlog
+
 from sceneseek.config import Settings
 from sceneseek.domain.errors import ModelUnavailableError
 from sceneseek.models.http import RemoteHttpClient
+
+logger = structlog.get_logger(__name__)
 
 
 def vlm_models_from_tags(tags: dict[str, Any]) -> set[str]:
@@ -33,11 +37,16 @@ def embed_health_ready(health: dict[str, Any]) -> bool:
     return True
 
 
+def asr_health_ready(health: dict[str, Any]) -> bool:
+    return bool(health.get("status") == "ok" and health.get("loaded"))
+
+
 async def ensure_models_ready(
     settings: Settings,
     *,
     vlm_client: RemoteHttpClient,
     embed_client: RemoteHttpClient,
+    asr_client: RemoteHttpClient | None = None,
 ) -> None:
     """Raise ``ModelUnavailableError`` unless the VLM and embedders are loaded."""
     try:
@@ -65,3 +74,15 @@ async def ensure_models_ready(
         raise ModelUnavailableError(
             f"embed server not ready at {settings.embed_server.base_url}: {reason}"
         )
+
+
+async def asr_available(settings: Settings, asr_client: RemoteHttpClient | None) -> bool:
+    """Best-effort ASR readiness. ASR is optional: never raises, only reports."""
+    if not settings.asr.enabled or asr_client is None:
+        return False
+    try:
+        health = await asr_client.get_json("/health")
+    except Exception as exc:
+        logger.info("asr_unavailable", base_url=settings.asr.base_url, error=str(exc)[:160])
+        return False
+    return asr_health_ready(health)

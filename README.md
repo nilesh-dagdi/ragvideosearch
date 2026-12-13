@@ -12,13 +12,41 @@ evaluation harness, performance/hardening). Results and caveats are in
 
 ## Architecture (summary)
 
-All model inference runs on the `vaultstack` host over an SSH local-forward:
+All model inference runs on the `vaultstack` host:
 
 - **SigLIP 2 + BGE-M3** — custom FastAPI model server on `vaultstack:11435`
 - **Qwen2.5-VL-7B** — Ollama `qwen2.5vl:7b` on `vaultstack:11434` (caption + rerank)
-- **Qdrant** — local Docker (named vectors + RRF fusion)
-- **SQLite + local disk** — metadata, videos, clips
-- **FastAPI** — local API and indexing orchestration
+- **faster-whisper large-v3** — ASR server on `vaultstack:11436` (voice/transcription)
+- **Qdrant** — `vaultstack:6333` (named vectors + RRF fusion, plus a `speech` collection)
+- **SQLite + local disk** — metadata, videos, clips, transcripts
+- **FastAPI** — API + indexing orchestration
+
+## Search channels
+
+`/search` blends a **visual** channel (SigLIP frames + BGE caption vectors, VLM rerank)
+with a **speech** channel (Whisper transcripts: FTS5 BM25 + BGE-M3 semantic, word-timestamp
+clip boundaries). Pass `"channels": ["speech"]` to search only spoken content, or rely on
+auto-routing (quotes / "says/said/mentions" bias toward speech). Results from speech carry
+`transcript` and `matched_words`.
+
+## Colleague / remote access (everything hosted on vaultstack)
+
+The API and all model servers run on `vaultstack` and bind to its loopback. Anyone with a
+`vaultstack` account reaches the app with a single SSH tunnel — no local install needed:
+
+```bash
+ssh -N -L 8100:127.0.0.1:8100 <their-user>@vaultstackai
+# then open http://localhost:8100
+```
+
+From a fresh checkout, one command deploys + starts everything on vaultstack:
+
+```powershell
+.\scripts\vaultstack_deploy.ps1 -SshUser nilesh    # bundle -> clone -> venv -> services -> migrate+reindex
+```
+
+See `scripts/vaultstack_setup.sh` for the server-side bootstrap (systemd user units:
+`sceneseek-embed`, `sceneseek-asr`, `sceneseek-api`).
 
 ## Quickstart
 
@@ -82,7 +110,7 @@ carries an `X-Request-ID` header (client-supplied values are echoed).
 | GET | `/videos` | list videos with status/progress counts |
 | GET | `/videos/{id}` | status, duration, progress, index version |
 | DELETE | `/videos/{id}` | remove vectors, rows, video file and cached clips |
-| POST | `/search` | `{query, video_id?, top_k?, rerank?}` → ranked segments |
+| POST | `/search` | `{query, video_id?, top_k?, rerank?, channels?:["visual","speech"]}` → ranked segments (visual + speech) |
 | GET | `/clips/{id}?start=&end=` | MP4 cut (supports HTTP Range) |
 | GET | `/health` | Qdrant, embed server, Ollama, active index version |
 | GET | `/metrics` | Prometheus exposition (HTTP, search, index, clip metrics) |

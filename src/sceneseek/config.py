@@ -89,6 +89,25 @@ class VlmConfig(_Section):
     keep_alive: str = "30m"
 
 
+class AsrConfig(_Section):
+    enabled: bool = True
+    base_url: str = "http://127.0.0.1:11436"
+    model: str = "large-v3"
+    compute_type: str = "int8_float16"
+    language: str | None = None
+    vad_filter: bool = True
+    word_timestamps: bool = True
+    beam_size: int = Field(default=5, ge=1)
+    timeout_s: float = Field(default=1800.0, gt=0)
+    retries: int = Field(default=0, ge=0)
+    sample_rate: int = Field(default=16000, ge=8000)
+    chunk_target_s: float = Field(default=5.0, gt=0)
+    chunk_max_s: float = Field(default=8.0, gt=0)
+    chunk_min_pause_s: float = Field(default=0.4, ge=0)
+    boundary_pad_s: float = Field(default=1.5, ge=0)
+    transliterate: bool = True
+
+
 class ModelsConfig(_Section):
     image_embedder: str = "google/siglip2-base-patch16-224"
     text_embedder: str = "BAAI/bge-m3"
@@ -115,6 +134,11 @@ class SearchConfig(_Section):
     merge_gap_s: float = Field(default=1.0, ge=0)
     max_clip_s: float = Field(default=15.0, gt=0)
     query_expansion: bool = False
+    speech_enabled: bool = True
+    speech_weight: float = Field(default=1.0, ge=0)
+    speech_min_score: float = Field(default=0.5, ge=0, le=1)
+    auto_speech_routing: bool = True
+    lexical_candidates: int = Field(default=20, ge=1)
 
 
 class ClipsConfig(_Section):
@@ -136,6 +160,7 @@ class QdrantConfig(_Section):
     api_key: str | None = None
     collection: str = "segments"
     frames_collection: str = "frames"
+    speech_collection: str = "speech"
     timeout_s: float = 30.0
 
 
@@ -157,6 +182,7 @@ class Settings(BaseSettings):
     segmentation: SegmentationConfig = Field(default_factory=SegmentationConfig)
     embed_server: EmbedServerConfig = Field(default_factory=EmbedServerConfig)
     vlm: VlmConfig = Field(default_factory=VlmConfig)
+    asr: AsrConfig = Field(default_factory=AsrConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     index: IndexConfig = Field(default_factory=IndexConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
@@ -178,6 +204,8 @@ class Settings(BaseSettings):
 
     def model_post_init(self, __context: object) -> None:
         self.segmentation.validate_bounds()
+        if self.asr.chunk_target_s > self.asr.chunk_max_s:
+            raise ValueError("asr.chunk_target_s must be <= asr.chunk_max_s")
 
     @property
     def data_dir(self) -> Path:

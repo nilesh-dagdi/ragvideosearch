@@ -40,6 +40,7 @@ async def build_context(settings: Settings | None = None) -> AppContext:
         resolved.qdrant.url,
         segments_collection=resolved.qdrant.collection,
         frames_collection=resolved.qdrant.frames_collection,
+        speech_collection=resolved.qdrant.speech_collection,
         api_key=resolved.qdrant.api_key,
         timeout_s=resolved.qdrant.timeout_s,
     )
@@ -63,6 +64,8 @@ def build_indexer(context: AppContext) -> Indexer:
         text_embedder=context.models.text_embedder,
         captioner=context.models.captioner,
         caption_prompt_version=context.models.caption_prompt_version,
+        transcriber=context.models.transcriber,
+        asr_client=context.models.asr_client,
     )
 
 

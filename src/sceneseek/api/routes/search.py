@@ -32,5 +32,6 @@ async def search(request: Request, body: SearchRequest) -> SearchResponse:
         video_id=body.video_id,
         top_k=body.top_k,
         rerank=body.rerank,
+        channels=body.channels,
     )
     return SearchResponse(query=body.query, results=hits)

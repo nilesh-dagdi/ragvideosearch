@@ -1,0 +1,15 @@
+[Unit]
+Description=SceneSeek embedding model server (SigLIP 2 + BGE-M3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/sceneseek/app/deploy/model_server
+Environment=DEVICE=cuda
+ExecStart=%h/embed-venv/bin/python -m uvicorn server:app --host 127.0.0.1 --port 11435
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

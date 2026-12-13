@@ -89,6 +89,7 @@ def probe_video(path: Path, ffprobe_bin: str | None = None) -> VideoMeta:
             height=height,
             codec=str(stream.get("codec_name") or ""),
             nb_frames=nb_frames,
+            has_audio=any(s.get("codec_type") == "audio" for s in streams),
         )
     except ValueError as exc:
         raise ProbeError(f"invalid video metadata for {path.name}: {exc}") from exc

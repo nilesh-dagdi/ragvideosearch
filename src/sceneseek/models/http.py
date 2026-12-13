@@ -46,6 +46,13 @@ class RemoteHttpClient:
         response = await self._client.get(path)
         return self._parse(response, path)
 
+    async def post_bytes(
+        self, path: str, data: bytes, *, headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """Post a raw body once (no retry); used for large ASR uploads."""
+        response = await self._client.post(path, content=data, headers=headers or {})
+        return self._parse(response, path)
+
     async def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] | None = None
         async for attempt in AsyncRetrying(
