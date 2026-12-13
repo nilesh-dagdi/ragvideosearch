@@ -2,7 +2,7 @@ paths:
   data_dir: ./data
 
 limits:
-  max_upload_mb: 2048
+  max_upload_mb: 20480
   allowed_ext: [.mp4, .mov, .mkv, .webm, .avi]
 
 segmentation:
@@ -39,7 +39,10 @@ index:
   version_prefix: v1
   max_failed_ratio: 0.2
   chunk_segments: 32
-  timeout_s: 1800
+  timeout_s: 0
+  timeout_factor: 3.0
+  timeout_grace_s: 900
+  min_timeout_s: 1800
   requeue_stale_s: 600
 
 search:

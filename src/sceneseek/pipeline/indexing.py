@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -15,7 +15,12 @@ import numpy as np
 import structlog
 
 from sceneseek.config import Settings
-from sceneseek.domain.errors import IndexingError, NotFoundError
+from sceneseek.domain.errors import (
+    IndexingError,
+    ModelNotFoundError,
+    ModelUnavailableError,
+    NotFoundError,
+)
 from sceneseek.domain.models import Caption, SegmentFrames, caption_text
 from sceneseek.ids import segment_id as make_segment_id
 from sceneseek.ingest.frames import sample_segment_frames
@@ -115,13 +120,29 @@ class Indexer:
         )
         started = time.perf_counter()
         try:
-            meta = await asyncio.to_thread(probe_video, path, self._settings.clips.ffmpeg_dir)
-            raw_scenes = await asyncio.to_thread(detect_scenes, path, duration_s=meta.duration_s)
+            meta = await self._run_stage(
+                video_id,
+                "probe",
+                probe_video,
+                path,
+                self._settings.clips.ffmpeg_dir,
+            )
+            raw_scenes = await self._run_stage(
+                video_id,
+                "scene_detect",
+                detect_scenes,
+                path,
+                duration_s=meta.duration_s,
+            )
             spans = build_segments(raw_scenes, meta.duration_s, self._settings.segmentation)
             if not spans:
                 raise IndexingError("segmenter produced no segments")
             specs = [(index, start, end) for index, (start, end) in enumerate(spans)]
-            sampled = await asyncio.to_thread(
+            total = len(specs)
+            await self._metadata.update_video(video_id, segments_total=total)
+            sampled = await self._run_stage(
+                video_id,
+                "frame_sampling",
                 sample_segment_frames,
                 path,
                 specs,
@@ -132,8 +153,6 @@ class Indexer:
             if not sampled:
                 raise IndexingError("frame sampler produced no segments")
 
-            total = len(sampled)
-            await self._metadata.update_video(video_id, segments_total=total)
             await self._vectors.ensure_collections(
                 visual_dim=self._image_embedder.dim,
                 text_dim=self._text_embedder.dim,
@@ -187,40 +206,44 @@ class Indexer:
             logger.exception("indexing_failed", video_id=video_id, error=str(exc))
             raise
 
+    async def _run_stage(
+        self,
+        job_video_id: str,
+        stage: str,
+        func: Callable[..., T],
+        *args: object,
+        **kwargs: object,
+    ) -> T:
+        """Run a blocking stage in a thread while logging a periodic heartbeat."""
+        started = time.perf_counter()
+        task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=30.0)
+                if done:
+                    return task.result()
+                logger.info(
+                    "index_heartbeat",
+                    video_id=job_video_id,
+                    stage=stage,
+                    elapsed_s=round(time.perf_counter() - started, 1),
+                )
+        finally:
+            if not task.done():
+                task.cancel()
+
     async def _process_batch(
         self, video_id: str, batch: Sequence[SegmentFrames]
     ) -> tuple[int, int]:
         try:
-            cached = await asyncio.gather(*(self._caption_cache.get(seg) for seg in batch))
-            captions: dict[int, Caption] = {
-                seg.index: caption
-                for seg, caption in zip(batch, cached, strict=True)
-                if caption is not None
-            }
-            missing = [seg for seg, caption in zip(batch, cached, strict=True) if caption is None]
-            if missing:
-                fresh = await self._captioner.caption(missing)
-                for segment, caption in zip(missing, fresh, strict=True):
-                    if caption is None:
-                        continue
-                    captions[segment.index] = caption
-                    await self._caption_cache.put(segment, caption)
-
-            valid = [
-                (segment, captions[segment.index])
-                for segment in batch
-                if segment.index in captions and segment.frames
-            ]
-            failed = len(batch) - len(valid)
-            if not valid:
-                return 0, failed
-
-            segment_points, frame_points, rows = await self._build(video_id, valid)
-            if frame_points:
-                await self._vectors.upsert_frames(frame_points)
-            await self._vectors.upsert_segments(segment_points)
-            await self._metadata.upsert_segments(rows)
-            return len(valid), failed
+            return await self._process_batch_once(video_id, batch)
+        except (ModelUnavailableError, ModelNotFoundError):
+            logger.error(
+                "index_model_unavailable",
+                video_id=video_id,
+                segments=len(batch),
+            )
+            raise
         except Exception as exc:
             logger.warning(
                 "index_chunk_failed",
@@ -229,7 +252,46 @@ class Indexer:
                 error=str(exc),
                 exc_info=True,
             )
-            return 0, len(batch)
+            if len(batch) <= 1:
+                return 0, 1
+            middle = len(batch) // 2
+            done_head, failed_head = await self._process_batch(video_id, batch[:middle])
+            done_tail, failed_tail = await self._process_batch(video_id, batch[middle:])
+            return done_head + done_tail, failed_head + failed_tail
+
+    async def _process_batch_once(
+        self, video_id: str, batch: Sequence[SegmentFrames]
+    ) -> tuple[int, int]:
+        cached = await asyncio.gather(*(self._caption_cache.get(seg) for seg in batch))
+        captions: dict[int, Caption] = {
+            seg.index: caption
+            for seg, caption in zip(batch, cached, strict=True)
+            if caption is not None
+        }
+        missing = [seg for seg, caption in zip(batch, cached, strict=True) if caption is None]
+        if missing:
+            fresh = await self._captioner.caption(missing)
+            for segment, caption in zip(missing, fresh, strict=True):
+                if caption is None:
+                    continue
+                captions[segment.index] = caption
+                await self._caption_cache.put(segment, caption)
+
+        valid = [
+            (segment, captions[segment.index])
+            for segment in batch
+            if segment.index in captions and segment.frames
+        ]
+        failed = len(batch) - len(valid)
+        if not valid:
+            return 0, failed
+
+        segment_points, frame_points, rows = await self._build(video_id, valid)
+        if frame_points:
+            await self._vectors.upsert_frames(frame_points)
+        await self._vectors.upsert_segments(segment_points)
+        await self._metadata.upsert_segments(rows)
+        return len(valid), failed
 
     async def _build(
         self, video_id: str, valid: Sequence[tuple[SegmentFrames, Caption]]

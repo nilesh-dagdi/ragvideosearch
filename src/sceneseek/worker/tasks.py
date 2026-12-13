@@ -8,13 +8,29 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 
-from sceneseek.config import get_settings
+from sceneseek.config import IndexConfig, get_settings
 from sceneseek.deps import AppContext, build_context, build_indexer
 from sceneseek.domain.errors import IndexingError
 from sceneseek.metrics import ACTIVE_JOBS, observe_index
+from sceneseek.models.preflight import ensure_models_ready
 from sceneseek.pipeline.indexing import IndexingResult
 
 logger = structlog.get_logger("sceneseek.worker")
+
+
+def resolve_index_timeout(index: IndexConfig, duration_s: float) -> float:
+    """Return the indexing budget for a video.
+
+    An explicit positive ``timeout_s`` wins. A value of ``0`` scales the budget
+    with the source duration so multi-hour videos are not killed mid-index,
+    while short clips keep the minimum budget.
+    """
+    if index.timeout_s > 0:
+        return index.timeout_s
+    return max(
+        index.min_timeout_s,
+        duration_s * index.timeout_factor + index.timeout_grace_s,
+    )
 
 
 async def index_with_context(context: AppContext, video_id: str) -> IndexingResult:
@@ -23,7 +39,16 @@ async def index_with_context(context: AppContext, video_id: str) -> IndexingResu
     Wrapped in ``asyncio.timeout`` so a hung job (model server, ffmpeg, Qdrant)
     cannot run forever; on timeout the row is marked ``failed``.
     """
+    await ensure_models_ready(
+        context.settings,
+        vlm_client=context.models.vlm_client,
+        embed_client=context.models.embed_client,
+    )
     timeout_s = context.settings.index.timeout_s
+    if timeout_s <= 0:
+        row = await context.metadata.get_video(video_id)
+        duration_s = row.duration_s if row is not None else 0.0
+        timeout_s = resolve_index_timeout(context.settings.index, duration_s)
     started = time.perf_counter()
     ACTIVE_JOBS.inc()
     try:

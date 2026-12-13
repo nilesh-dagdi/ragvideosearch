@@ -59,4 +59,6 @@ class HealthResponse(BaseModel):
     qdrant: bool
     embed_server: bool
     ollama: bool
+    vlm_model: str | None = None
+    vlm_model_present: bool = False
     index_version: str | None = None

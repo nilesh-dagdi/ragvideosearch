@@ -19,9 +19,10 @@ class JobScheduler:
     the scheduler only owns cancellation and final status bookkeeping.
     """
 
-    def __init__(self, *, shutdown_grace_s: float = 10.0) -> None:
+    def __init__(self, *, shutdown_grace_s: float = 10.0, max_active: int = 1) -> None:
         self._tasks: set[asyncio.Task[None]] = set()
         self._shutdown_grace_s = shutdown_grace_s
+        self._semaphore = asyncio.Semaphore(max(1, max_active))
 
     @property
     def active(self) -> int:
@@ -37,7 +38,8 @@ class JobScheduler:
 
     async def _run(self, context: AppContext, video_id: str, runner: IndexRunner) -> None:
         try:
-            await runner(context, video_id)
+            async with self._semaphore:
+                await runner(context, video_id)
         except asyncio.CancelledError:
             logger.info("index_cancelled", video_id=video_id)
             await self._mark(context, video_id, "queued", "cancelled during shutdown")

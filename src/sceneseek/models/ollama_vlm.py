@@ -17,7 +17,7 @@ from typing import Any
 import structlog
 from pydantic import ValidationError
 
-from sceneseek.domain.errors import ModelResponseError
+from sceneseek.domain.errors import ModelNotFoundError
 from sceneseek.domain.models import Caption, SegmentFrames
 from sceneseek.models.http import JsonPoster
 from sceneseek.models.schema import caption_schema
@@ -132,11 +132,17 @@ class OllamaVLM:
             "stream": False,
             "format": caption_schema(),
             "keep_alive": self._keep_alive,
-            "options": {"num_ctx": self._num_ctx, "temperature": 0},
+            "options": {
+                "num_ctx": self._num_ctx,
+                "num_predict": 512,
+                "temperature": 0,
+            },
         }
         try:
             data = await self._client.post_json("/api/chat", payload)
-        except ModelResponseError as exc:
+        except ModelNotFoundError:
+            raise
+        except Exception as exc:
             logger.warning("caption_request_failed", segment=segment.index, error=str(exc))
             return None
         content = data.get("message", {}).get("content")
@@ -173,7 +179,9 @@ class OllamaVLM:
         }
         try:
             data = await self._client.post_json("/api/generate", payload)
-        except ModelResponseError as exc:
+        except ModelNotFoundError:
+            raise
+        except Exception as exc:
             logger.warning("rerank_request_failed", segment=item.index, error=str(exc))
             return 0.0
         entries = data.get("logprobs")

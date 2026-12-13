@@ -47,6 +47,10 @@ class ModelResponseError(ModelError):
     pass
 
 
+class ModelNotFoundError(ModelResponseError):
+    """The configured model is absent from the server (permanent, do not retry)."""
+
+
 class StorageError(SceneSeekError):
     pass
 

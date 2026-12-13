@@ -12,7 +12,7 @@ from tenacity import (
     wait_exponential,
 )
 
-from sceneseek.domain.errors import ModelResponseError, ModelUnavailableError
+from sceneseek.domain.errors import ModelNotFoundError, ModelResponseError, ModelUnavailableError
 
 
 class JsonPoster(Protocol):
@@ -67,6 +67,10 @@ class RemoteHttpClient:
             raise ModelUnavailableError(
                 f"{path} -> HTTP {response.status_code}: {response.text[:200]}"
             )
+        if response.status_code == 404:
+            body = response.text.lower()
+            if "model" in body and "not found" in body:
+                raise ModelNotFoundError(f"{path} -> HTTP 404: {response.text[:200]}")
         if response.status_code >= 400:
             raise ModelResponseError(
                 f"{path} -> HTTP {response.status_code}: {response.text[:200]}"

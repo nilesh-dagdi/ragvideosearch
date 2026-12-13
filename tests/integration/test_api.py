@@ -49,14 +49,24 @@ class FakeVectors:
 
 
 class FakeHttp:
-    def __init__(self, ok: bool = True) -> None:
+    def __init__(self, ok: bool = True, payload: dict[str, Any] | None = None) -> None:
         self.ok = ok
+        self.payload = payload
         self.paths: list[str] = []
 
     async def get_json(self, path: str) -> dict[str, Any]:
         self.paths.append(path)
         if not self.ok:
             raise RuntimeError(f"unavailable: {path}")
+        if self.payload is not None:
+            return self.payload
+        if path == "/api/tags":
+            return {"models": [{"name": "qwen2.5vl:7b"}]}
+        if path == "/health":
+            return {
+                "status": "ok",
+                "models": {"siglip": {"loaded": True}, "bge": {"loaded": True}},
+            }
         return {}
 
 
@@ -155,6 +165,22 @@ async def test_upload_lists_and_reports_status(api: ApiEnv, sample_video: Path) 
     assert missing.json()["error"]["code"] == "not_found"
 
 
+async def test_upload_rejects_oversized_body_before_parsing(api: ApiEnv) -> None:
+    original = api.context.settings.limits.max_upload_mb
+    api.context.settings.limits.max_upload_mb = 1
+    try:
+        payload = b"0" * (3 * 1024 * 1024)
+        response = await api.client.post(
+            "/videos", files={"file": ("big.mp4", payload, "video/mp4")}
+        )
+    finally:
+        api.context.settings.limits.max_upload_mb = original
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "upload_too_large"
+    assert api.calls == []
+
+
 async def test_delete_removes_vectors_files_and_rows(api: ApiEnv, sample_video: Path) -> None:
     video_id = await _upload(api, sample_video)
     row = await api.context.metadata.get_video(video_id)
@@ -235,6 +261,8 @@ async def test_health_reports_dependencies(api: ApiEnv) -> None:
     assert body["qdrant"] is True
     assert body["embed_server"] is True
     assert body["ollama"] is True
+    assert body["vlm_model_present"] is True
+    assert body["vlm_model"] == "qwen2.5vl:7b"
     assert api.models.embed_client.paths == ["/health"]
     assert api.models.vlm_client.paths == ["/api/tags"]
 
@@ -242,6 +270,15 @@ async def test_health_reports_dependencies(api: ApiEnv) -> None:
     degraded = await api.client.get("/health")
     assert degraded.json()["status"] == "degraded"
     assert degraded.json()["qdrant"] is False
+
+
+async def test_health_degrades_when_vlm_model_missing(api: ApiEnv) -> None:
+    api.models.vlm_client.payload = {"models": []}
+    response = await api.client.get("/health")
+    body = response.json()
+    assert body["status"] == "degraded"
+    assert body["ollama"] is True
+    assert body["vlm_model_present"] is False
 
 
 async def test_upload_rejects_unsupported_type(api: ApiEnv) -> None:

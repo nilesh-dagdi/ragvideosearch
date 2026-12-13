@@ -16,6 +16,14 @@ def test_loads_yaml_defaults() -> None:
     assert settings.search.rerank is True
 
 
+def test_large_video_defaults() -> None:
+    settings = Settings()
+    assert settings.limits.max_upload_mb == 20480
+    assert settings.index.timeout_s == 0.0
+    assert settings.index.timeout_factor == 3.0
+    assert settings.index.min_timeout_s == 1800.0
+
+
 def test_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SCENESEEK_VLM__MODEL", "qwen-test:9b")
     monkeypatch.setenv("SCENESEEK_SEARCH__RERANK", "false")

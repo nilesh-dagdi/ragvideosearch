@@ -33,7 +33,7 @@ class PathsConfig(_Section):
 
 
 class LimitsConfig(_Section):
-    max_upload_mb: int = Field(default=2048, ge=1)
+    max_upload_mb: int = Field(default=20480, ge=1)
     allowed_ext: list[str] = Field(
         default_factory=lambda: [".mp4", ".mov", ".mkv", ".webm", ".avi"]
     )
@@ -99,7 +99,10 @@ class IndexConfig(_Section):
     version_prefix: str = "v1"
     max_failed_ratio: float = Field(default=0.2, ge=0, le=1)
     chunk_segments: int = Field(default=32, ge=1)
-    timeout_s: float = Field(default=1800.0, gt=0)
+    timeout_s: float = Field(default=0.0, ge=0)
+    timeout_factor: float = Field(default=3.0, gt=0)
+    timeout_grace_s: float = Field(default=900.0, ge=0)
+    min_timeout_s: float = Field(default=1800.0, gt=0)
     requeue_stale_s: float = Field(default=600.0, gt=0)
 
 

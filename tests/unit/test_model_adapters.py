@@ -4,18 +4,21 @@ import json
 import math
 from typing import Any
 
+import httpx
 import numpy as np
 import pytest
 
-from sceneseek.domain.errors import ModelResponseError
+from sceneseek.domain.errors import ModelNotFoundError, ModelResponseError
 from sceneseek.domain.models import Frame, SegmentFrames
 from sceneseek.models.bge import RemoteBgeEmbedder
+from sceneseek.models.http import RemoteHttpClient
 from sceneseek.models.ollama_vlm import (
     OllamaVLM,
     text_score,
     yes_score_from_logprobs,
 )
 from sceneseek.models.prompts import prompt_version
+from sceneseek.models.schema import caption_schema
 from sceneseek.models.siglip import RemoteSiglipEmbedder
 
 
@@ -30,6 +33,14 @@ class StubPoster:
         if isinstance(value, list):
             return value.pop(0)
         return value
+
+
+class RaisingPoster:
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    async def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        raise self._exc
 
 
 def _segment(index: int = 0) -> SegmentFrames:
@@ -139,6 +150,7 @@ async def test_ollama_caption_parses_structured_output() -> None:
     assert path == "/api/chat"
     assert payload["format"]["type"] == "object"
     assert payload["options"]["num_ctx"] == 8192
+    assert payload["options"]["num_predict"] == 512
     assert len(payload["messages"][0]["images"]) == 2
 
 
@@ -157,6 +169,50 @@ async def test_ollama_caption_invalid_json_returns_none() -> None:
     vlm = OllamaVLM(stub, model="m", caption_prompt="cap", rerank_prompt="re")
     captions = await vlm.caption([_segment()])
     assert captions == [None]
+
+
+@pytest.mark.asyncio
+async def test_ollama_caption_request_error_returns_none() -> None:
+    poster = RaisingPoster(httpx.ReadTimeout("slow caption"))
+    vlm = OllamaVLM(poster, model="m", caption_prompt="cap", rerank_prompt="re")
+    assert await vlm.caption([_segment()]) == [None]
+
+
+def test_http_client_detects_missing_model() -> None:
+    response = httpx.Response(404, text='{"error":"model \'qwen2.5vl:7b\' not found"}')
+    with pytest.raises(ModelNotFoundError):
+        RemoteHttpClient._parse(response, "/api/chat")
+
+
+@pytest.mark.asyncio
+async def test_ollama_caption_missing_model_is_fatal() -> None:
+    poster = RaisingPoster(ModelNotFoundError("model missing"))
+    vlm = OllamaVLM(poster, model="m", caption_prompt="cap", rerank_prompt="re")
+    with pytest.raises(ModelNotFoundError):
+        await vlm.caption([_segment()])
+
+
+@pytest.mark.asyncio
+async def test_ollama_rerank_request_error_returns_zero() -> None:
+    poster = RaisingPoster(httpx.ReadTimeout("slow rerank"))
+    vlm = OllamaVLM(poster, model="m", caption_prompt="cap", rerank_prompt="Q: {query}")
+    assert await vlm.score("x", [_segment()]) == [0.0]
+
+
+@pytest.mark.asyncio
+async def test_ollama_rerank_missing_model_is_fatal() -> None:
+    poster = RaisingPoster(ModelNotFoundError("model missing"))
+    vlm = OllamaVLM(poster, model="m", caption_prompt="cap", rerank_prompt="Q: {query}")
+    with pytest.raises(ModelNotFoundError):
+        await vlm.score("x", [_segment()])
+
+
+def test_caption_schema_bounds_arrays() -> None:
+    properties = caption_schema()["properties"]
+    assert properties["actions"]["maxItems"] == 8
+    assert properties["objects"]["maxItems"] == 12
+    assert properties["people"]["maxItems"] == 6
+    assert properties["tags"]["maxItems"] == 12
 
 
 @pytest.mark.asyncio

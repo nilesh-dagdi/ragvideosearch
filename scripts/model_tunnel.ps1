@@ -28,6 +28,16 @@ function Test-Endpoints {
     return $true
 }
 
+foreach ($port in $LocalPorts) {
+    $listener = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($listener) {
+        $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+        if ($owner -and $owner.ProcessName -like "ollama*") {
+            throw "Local Ollama is listening on 127.0.0.1:$port and would shadow the vaultstack tunnel. Stop it and disable autostart, then rerun."
+        }
+    }
+}
+
 if (Test-Endpoints) {
     Write-Host "tunnel already up" -ForegroundColor Green
     exit 0

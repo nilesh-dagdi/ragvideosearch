@@ -29,7 +29,8 @@ async def upload_video(
     context = get_context(request)
     content_type = file.content_type or ""
     if content_type and not (
-        content_type.startswith("video/") or content_type == "application/octet-stream"
+        content_type.startswith("video/")
+        or content_type in ("application/octet-stream", "application/x-matroska")
     ):
         raise UnsupportedMediaError(f"unsupported content type: {content_type}")
 

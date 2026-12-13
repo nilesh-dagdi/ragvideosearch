@@ -13,9 +13,9 @@ def caption_schema() -> dict[str, Any]:
     person: dict[str, Any] = {
         "type": "object",
         "properties": {
-            "description": {"type": "string"},
-            "emotion": {"type": "string"},
-            "body_language": {"type": "string"},
+            "description": {"type": "string", "maxLength": 400},
+            "emotion": {"type": "string", "maxLength": 60},
+            "body_language": {"type": "string", "maxLength": 200},
         },
         "required": ["description", "emotion", "body_language"],
         "additionalProperties": False,
@@ -23,13 +23,25 @@ def caption_schema() -> dict[str, Any]:
     return {
         "type": "object",
         "properties": {
-            "summary": {"type": "string"},
-            "actions": {"type": "array", "items": {"type": "string"}},
-            "objects": {"type": "array", "items": {"type": "string"}},
-            "scene": {"type": "string"},
-            "people": {"type": "array", "items": person},
-            "mood": {"type": "string"},
-            "tags": {"type": "array", "items": {"type": "string"}},
+            "summary": {"type": "string", "maxLength": 600},
+            "actions": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 160},
+                "maxItems": 8,
+            },
+            "objects": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 120},
+                "maxItems": 12,
+            },
+            "scene": {"type": "string", "maxLength": 300},
+            "people": {"type": "array", "items": person, "maxItems": 6},
+            "mood": {"type": "string", "maxLength": 120},
+            "tags": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 60},
+                "maxItems": 12,
+            },
         },
         "required": [
             "summary",

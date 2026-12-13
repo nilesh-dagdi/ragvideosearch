@@ -34,8 +34,15 @@ class ModelBundle:
 
 
 def build_models(settings: Settings) -> ModelBundle:
-    embed_client = RemoteHttpClient(settings.embed_server.base_url)
-    vlm_client = RemoteHttpClient(settings.vlm.base_url)
+    embed_client = RemoteHttpClient(
+        settings.embed_server.base_url,
+        timeout_s=settings.embed_server.timeout_s,
+    )
+    vlm_client = RemoteHttpClient(
+        settings.vlm.base_url,
+        timeout_s=settings.vlm.timeout_s,
+        attempts=settings.vlm.retries + 1,
+    )
     image_embedder = RemoteSiglipEmbedder(embed_client, batch_size=settings.embed_server.batch_size)
     text_embedder = RemoteBgeEmbedder(embed_client, batch_size=settings.embed_server.batch_size)
     vlm = OllamaVLM(
