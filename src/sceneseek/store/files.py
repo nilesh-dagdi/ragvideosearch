@@ -78,7 +78,7 @@ class FileStore:
         )
 
     def resolve(self, relative: str) -> Path:
-        candidate = (self.root / relative).resolve()
+        candidate = (self.root / relative.replace("\\", "/")).resolve()
         if not candidate.is_relative_to(self.root):
             raise StorageError(f"path escapes file store: {relative}")
         return candidate

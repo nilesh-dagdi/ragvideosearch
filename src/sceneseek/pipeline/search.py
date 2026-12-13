@@ -181,7 +181,7 @@ class SearchEngine:
         self._index_version = index_version
 
     def _resolve_path(self, stored: str) -> Path:
-        path = Path(stored)
+        path = Path(stored.replace("\\", "/"))
         if not path.is_absolute():
             path = self._settings.data_dir / path
         return path
