@@ -22,7 +22,9 @@ _VERSION = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
 
 async def _make_engine(tmp_path: Path):
     settings: Settings = load_settings(
-        paths={"data_dir": str(tmp_path)}, asr={"enabled": True}, search={"rerank": False}
+        paths={"data_dir": str(tmp_path)},
+        asr={"enabled": True},
+        search={"rerank": False, "speech_min_score": 0.0},
     )
     settings.ensure_dirs()
     base = get_settings()

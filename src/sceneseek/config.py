@@ -128,17 +128,33 @@ class IndexConfig(_Section):
 class SearchConfig(_Section):
     candidate_k: int = Field(default=30, ge=1)
     rerank: bool = True
+    # `rerank_k` is a floor: with `rerank_count == 0` the engine reranks
+    # ``max(rerank_k, requested top_k)`` eligible candidates so a top_k of 10 is
+    # never silently pruned to 3. Set `rerank_count > 0` for an explicit cap.
     rerank_k: int = Field(default=3, ge=1)
+    rerank_count: int = Field(default=0, ge=0)
     rerank_weight: float = Field(default=0.6, ge=0, le=1)
-    min_score: float = 0.0
+    rerank_min_prob: float = Field(default=0.5, ge=0, le=1)
+    min_score: float = Field(default=0.25, ge=0, le=1)
+    # Independent per-channel calibration. SigLIP (visual) and BGE-M3 (caption)
+    # cosine scales are not comparable, so each modality is gated and mapped to
+    # [0, 1] with its own bounds before blending. The *_full_score values are the
+    # approximate cosine considered a strong match for that channel; tune them
+    # from the distributions documented in README.
+    visual_min_score: float = Field(default=0.10, ge=0, le=1)
+    caption_min_score: float = Field(default=0.55, ge=0, le=1)
+    visual_full_score: float = Field(default=0.30, gt=0, le=1)
+    caption_full_score: float = Field(default=0.65, gt=0, le=1)
     merge_gap_s: float = Field(default=1.0, ge=0)
     max_clip_s: float = Field(default=15.0, gt=0)
     query_expansion: bool = False
     speech_enabled: bool = True
     speech_weight: float = Field(default=1.0, ge=0)
-    speech_min_score: float = Field(default=0.5, ge=0, le=1)
+    speech_min_score: float = Field(default=0.63, ge=0, le=1)
     auto_speech_routing: bool = True
     lexical_candidates: int = Field(default=20, ge=1)
+    speech_query_aliases: bool = True
+    speech_translate: bool = False
 
 
 class ClipsConfig(_Section):

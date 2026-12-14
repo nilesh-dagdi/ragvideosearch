@@ -64,6 +64,15 @@ class Reranker(Protocol):
 
 
 @runtime_checkable
+class SpeechTranslator(Protocol):
+    """Optional English-to-Hindi query translator for speech search."""
+
+    async def translate(self, text: str) -> str | None:
+        """Return a Hindi translation, or None when unavailable."""
+        ...
+
+
+@runtime_checkable
 class Transcriber(Protocol):
     """Speech-to-text with word-level timestamps (faster-whisper on vaultstack)."""
 

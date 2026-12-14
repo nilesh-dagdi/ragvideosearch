@@ -29,6 +29,78 @@ clip boundaries). Pass `"channels": ["speech"]` to search only spoken content, o
 auto-routing (quotes / "says/said/mentions" bias toward speech). Results from speech carry
 `transcript` and `matched_words`.
 
+Object/scene queries stay visual-only: with `search.auto_speech_routing: true`, the speech
+channel is searched only for quotes, speech verbs, or an explicit `channels` override.
+
+## Precision gating and calibration
+
+Search confidence is absolute, not rank-relative. RRF is used only to build candidates;
+each candidate is then gated on its **raw** cosine score and mapped to `[0, 1]` with
+per-channel bounds before reranking:
+
+- `search.visual_min_score` / `search.caption_min_score` — independent gates for SigLIP
+  (visual) and BGE-M3 (caption). Their cosine scales are not comparable, so they are never
+  thresholded against a shared value.
+- `search.visual_full_score` / `search.caption_full_score` — the cosine treated as a strong
+  match for that channel. Measured on the vaultstack corpus: SigLIP visual `~0.10-0.35`
+  (relevant) vs `~0.00-0.12` (unrelated); BGE-M3 caption `~0.60-0.70` (relevant) vs
+  `~0.20-0.51` (same-topic decoys). The default `caption_min_score` of `0.55` sits in that
+  gap. Measure on your own corpus and adjust.
+- `search.min_score` — minimum blended score after optional rerank.
+- `search.rerank_min_prob` — drop a hit when the VLM's P(yes) is below this.
+- `search.rerank_count` — `0` reranks `max(rerank_k, top_k)` **eligible** candidates, so a
+  `top_k=10` request is never silently reduced to 3. A positive value is an explicit cap.
+  When reranking is enabled, only hits the reranker actually scored are returned, so
+  candidates outside the budget are dropped rather than surfaced unvalidated; returning
+  fewer than `top_k` is intentional.
+- Pre-gating runs before VLM rerank, so irrelevant candidates never consume inference.
+
+A query with no candidate above the gates returns `[]` instead of a full list of
+confident-looking clips. These are search-only settings: no re-index and no
+`index_version` change are required.
+
+### Speech channel confidence
+
+Speech hits keep their own calibrated score:
+`max(BGE-M3 semantic cosine, lexical fuzzy confidence)`. Alias-expanded queries add a
+small lexical-agreement bonus (`0.05 * lexical confidence`, shown in
+`explain.speech_alias_bonus`) so an exact Hindi alias match outranks an incidental
+English semantic match. Visual and speech hits are ordered by channel RRF, but RRF is
+**not** used as confidence; `explain.channel_rrf` is debug-only. The two channels are
+merged in separate streams, so a weak speech chunk never inherits a strong visual
+score.
+
+`search.speech_min_score` defaults to `0.63`, validated on the vaultstack corpus:
+
+| Positive speech query | Top score | Negative speech query | Top score |
+|---|---|---|---|
+| `says camera` | 0.891 | `says helicopter` | 0.620 |
+| `says password` | 0.735 | `says cryptocurrency` | 0.604 |
+| `says haircut` | 0.690 | `someone saying dog` | 0.597 |
+| `says shoes` / `says mummy` | 0.662 / 0.679 | `says elephant` | 0.578 |
+| `does he mention the haircut` | 0.646 | `says quantum physics` | 0.538 |
+| `i love you is said` | 0.754 | | |
+
+A floor of `0.60` was rejected because `helicopter` and `cryptocurrency` would pass.
+The final gate is applied to **every** speech hit, including lexical-only matches, so
+weak fuzzy hits cannot bypass the floor. Lexical confidence reports the actual fuzzy
+ratio (plus raw BM25 in `explain.speech_bm25`), not the configured threshold.
+
+English queries against Hindi transcripts score systematically lower, so
+`search.speech_query_aliases` (default `true`) adds a curated Hindi alias set before
+the semantic search. For example, `i love you is said` searches
+`मैं तुमसे प्यार करता हूँ` / `मैंने प्यार किया है तुमसे`, retrieving the genuine
+Hindi line (raw semantic `0.722`, final `0.754` with lexical agreement) while the
+known negatives stay below the floor. This is a zero-latency path and is
+search-only. `search.speech_translate` (default `false`)
+enables an optional VLM translation fallback for arbitrary English phrases; on
+vaultstack it adds roughly **4-8s per query**, so it is opt-in. Both features can be
+changed without re-indexing; `index_version` is unchanged.
+
+Remaining P1 gap: short Romanized-Hindi tokens such as `pyar` can still miss because
+the translation alias scores below the floor without the surrounding phrase. Queries
+that include the full phrase (`i love you`) are covered by the aliases.
+
 ## Colleague / remote access (everything hosted on vaultstack)
 
 The API and all model servers run on `vaultstack` and bind to its loopback. Anyone with a
@@ -110,7 +182,7 @@ carries an `X-Request-ID` header (client-supplied values are echoed).
 | GET | `/videos` | list videos with status/progress counts |
 | GET | `/videos/{id}` | status, duration, progress, index version |
 | DELETE | `/videos/{id}` | remove vectors, rows, video file and cached clips |
-| POST | `/search` | `{query, video_id?, top_k?, rerank?, channels?:["visual","speech"]}` → ranked segments (visual + speech) |
+| POST | `/search` | `{query, video_id?, top_k?, rerank?, channels?}` → ranked segments (visual + speech) |
 | GET | `/clips/{id}?start=&end=` | MP4 cut (supports HTTP Range) |
 | GET | `/health` | Qdrant, embed server, Ollama, active index version |
 | GET | `/metrics` | Prometheus exposition (HTTP, search, index, clip metrics) |
@@ -154,9 +226,10 @@ The single-page UI has two tabs:
 
 - **Library** — drag-and-drop one or more videos, watch `queued → processing →
   ready` progress, and delete videos.
-- **Ask** — type a natural-language question (optionally scoped to one video,
-  with an opt-in VLM rerank toggle) and get ranked clips with inline playback
-  and download links.
+- **Ask** — type a natural-language question, choose **Visual / Speech / Both**,
+  optionally scope the search to one ready video, and get ranked clips with
+  inline playback and download links. The Ask controls apply immediately when
+  Search runs.
 
 The API docs remain available at `/docs`.
 

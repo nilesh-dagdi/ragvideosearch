@@ -1,16 +1,39 @@
 "use strict";
 
-const state = { videos: [], readyKey: "", loading: false };
+const MODE_LABELS = {
+  visual: "Visual",
+  speech: "Speech",
+  both: "Both",
+};
+
+const state = {
+  videos: [],
+  mode: "both",
+  videoId: "",
+  videoQuery: "",
+  readyKey: "",
+  loading: false,
+  hasSearched: false,
+  searching: false,
+  pendingRerun: false,
+};
 
 const el = (id) => document.getElementById(id);
 const videoList = el("video-list");
 const queueBox = el("upload-queue");
 const fileInput = el("file-input");
 const dropzone = el("dropzone");
-const videoFilter = el("video-filter");
 const results = el("results");
 const askStatus = el("ask-status");
 const toastBox = el("toast");
+const scopeSummary = el("scope-summary");
+const videoPicker = el("video-picker");
+const videoTrigger = el("video-trigger");
+const videoPopover = el("video-popover");
+const videoOptions = el("video-options-list");
+const clearVideo = el("clear-video");
+const readyCount = el("ready-video-count");
+const videoSearch = el("video-search");
 
 function esc(value) {
   return String(value ?? "")
@@ -58,6 +81,156 @@ function fmtDuration(seconds) {
   return minutes ? `${minutes}m ${rest}s` : `${rest}s`;
 }
 
+function selectedVideo() {
+  if (!state.videoId) return null;
+  return state.videos.find((video) => video.id === state.videoId && video.status === "ready") ?? null;
+}
+
+function videoLabel() {
+  return selectedVideo()?.filename ?? "All videos";
+}
+
+function videoMeta() {
+  const video = selectedVideo();
+  return video ? fmtDuration(video.duration_s) : "Library-wide";
+}
+
+function videoNameFor(id) {
+  if (!id) return "";
+  const video = state.videos.find((entry) => entry.id === id);
+  return video ? video.filename : "";
+}
+
+function channelsForMode(mode) {
+  if (mode === "visual") return ["visual"];
+  if (mode === "speech") return ["speech"];
+  return ["visual", "speech"];
+}
+
+function modeDescription(mode) {
+  if (mode === "visual") return "visual results";
+  if (mode === "speech") return "spoken results";
+  return "visual and speech results";
+}
+
+function scopeText() {
+  const scope = state.videoId ? `“${videoLabel()}”` : "all videos";
+  return `Searching ${scope} for ${modeDescription(state.mode)}.`;
+}
+
+function updateScopeUI() {
+  document.querySelectorAll(".segment").forEach((button) => {
+    const active = button.dataset.mode === state.mode;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+
+  el("video-value").textContent = videoLabel();
+  el("video-meta").textContent = videoMeta();
+  videoTrigger.setAttribute("aria-label", `Choose video scope: ${videoLabel()}`);
+  clearVideo.hidden = !state.videoId;
+  scopeSummary.textContent = scopeText();
+
+  if (!videoPopover.hidden) renderVideoOptions();
+}
+
+function currentSearchSnapshot() {
+  return {
+    query: el("query").value.trim(),
+    mode: state.mode,
+    videoId: state.videoId,
+    topK: Number(el("top-k").value),
+    rerank: el("rerank").checked,
+  };
+}
+
+function snapshotsEqual(left, right) {
+  return (
+    left.query === right.query &&
+    left.mode === right.mode &&
+    left.videoId === right.videoId &&
+    left.topK === right.topK &&
+    left.rerank === right.rerank
+  );
+}
+
+function maybeRerunSearch() {
+  if (!state.hasSearched || !el("query").value.trim()) return;
+  if (state.searching) {
+    state.pendingRerun = true;
+    return;
+  }
+  runSearch();
+}
+
+function closeVideoPopover() {
+  videoPopover.hidden = true;
+  videoTrigger.setAttribute("aria-expanded", "false");
+  videoTrigger.classList.remove("open");
+}
+
+function openVideoPopover() {
+  state.videoQuery = "";
+  videoSearch.value = "";
+  videoPopover.hidden = false;
+  videoTrigger.setAttribute("aria-expanded", "true");
+  videoTrigger.classList.add("open");
+  renderVideoOptions();
+  requestAnimationFrame(() => videoSearch.focus());
+}
+
+function toggleVideoPopover() {
+  if (videoPopover.hidden) openVideoPopover();
+  else closeVideoPopover();
+}
+
+function renderVideoOptions() {
+  const ready = state.videos.filter((video) => video.status === "ready");
+  readyCount.textContent = `${ready.length} ready`;
+
+  const query = state.videoQuery.trim().toLowerCase();
+  const matches = ready.filter((video) => video.filename.toLowerCase().includes(query));
+  const allSelected = !state.videoId;
+
+  let html = `
+    <button
+      type="button"
+      class="video-option${allSelected ? " selected" : ""}"
+      data-video-option=""
+      aria-pressed="${allSelected}"
+    >
+      <span class="option-copy">
+        <strong>All videos</strong>
+        <small>Search the whole library</small>
+      </span>
+      <span class="check">✓</span>
+    </button>`;
+
+  html += matches
+    .map(
+      (video) => `
+        <button
+          type="button"
+          class="video-option${state.videoId === video.id ? " selected" : ""}"
+          data-video-option="${esc(video.id)}"
+          aria-pressed="${state.videoId === video.id}"
+        >
+          <span class="option-copy">
+            <strong>${esc(video.filename)}</strong>
+            <small>${fmtDuration(video.duration_s)} · ${video.segments_total || 0} segments</small>
+          </span>
+          <span class="check">✓</span>
+        </button>`,
+    )
+    .join("");
+
+  if (!matches.length && query) {
+    html += `<div class="popover-empty">No ready video matches “${esc(state.videoQuery.trim())}”.</div>`;
+  }
+
+  videoOptions.innerHTML = html;
+}
+
 /* ---------------------------------------------------------------- tabs */
 document.querySelectorAll(".tab").forEach((tab) => {
   tab.addEventListener("click", () => {
@@ -75,7 +248,7 @@ async function loadVideos() {
   try {
     state.videos = await api("/videos");
     renderVideos();
-    renderFilter();
+    syncVideoSelection();
   } catch (err) {
     toast(err.message);
   } finally {
@@ -107,11 +280,7 @@ function renderVideos() {
           <div class="video-meta">
             <span>${fmtDuration(video.duration_s)}</span>
             <span>${video.width}×${video.height}</span>
-            ${
-              total
-                ? `<span>${done}/${total} segments</span>`
-                : ""
-            }
+            ${total ? `<span>${done}/${total} segments</span>` : ""}
             ${video.index_version ? `<span>${esc(video.index_version)}</span>` : ""}
           </div>
           ${video.error ? `<div class="error-text">${esc(video.error)}</div>` : ""}
@@ -120,20 +289,16 @@ function renderVideos() {
     .join("");
 }
 
-function renderFilter() {
+function syncVideoSelection() {
   const ready = state.videos.filter((video) => video.status === "ready");
-  const key = ready.map((video) => video.id).join(",");
-  if (key === state.readyKey) return;
-  state.readyKey = key;
-  const current = videoFilter.value;
-  videoFilter.innerHTML =
-    '<option value="">All videos</option>' +
-    ready
-      .map((video) => `<option value="${esc(video.id)}">${esc(video.filename)}</option>`)
-      .join("");
-  if ([...videoFilter.options].some((option) => option.value === current)) {
-    videoFilter.value = current;
+  const key = ready.map((video) => `${video.id}:${video.filename}`).join(",");
+  const invalid = state.videoId && !ready.some((video) => video.id === state.videoId);
+  if (invalid) state.videoId = "";
+  if (key !== state.readyKey) {
+    state.readyKey = key;
+    updateScopeUI();
   }
+  if (invalid) maybeRerunSearch();
 }
 
 videoList.addEventListener("click", async (event) => {
@@ -229,7 +394,68 @@ dropzone.addEventListener("click", (event) => {
   if (event.target === dropzone) fileInput.click();
 });
 
-/* ----------------------------------------------------------------- ask */
+/* ------------------------------------------------------- scope events */
+document.querySelectorAll(".segment").forEach((button) => {
+  button.addEventListener("click", () => {
+    if (!button.dataset.mode || button.dataset.mode === state.mode) return;
+    state.mode = button.dataset.mode;
+    updateScopeUI();
+    maybeRerunSearch();
+  });
+});
+
+videoTrigger.addEventListener("click", toggleVideoPopover);
+clearVideo.addEventListener("click", () => {
+  if (!state.videoId) return;
+  state.videoId = "";
+  closeVideoPopover();
+  updateScopeUI();
+  maybeRerunSearch();
+});
+
+videoOptions.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-video-option]");
+  if (!button) return;
+  state.videoId = button.dataset.videoOption ?? "";
+  closeVideoPopover();
+  updateScopeUI();
+  maybeRerunSearch();
+});
+
+videoSearch.addEventListener("input", (event) => {
+  state.videoQuery = event.target.value;
+  renderVideoOptions();
+});
+
+videoSearch.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") event.preventDefault();
+});
+
+document.addEventListener("click", (event) => {
+  if (!videoPopover.hidden && !videoPicker.contains(event.target)) {
+    closeVideoPopover();
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !videoPopover.hidden) closeVideoPopover();
+});
+
+el("top-k").addEventListener("change", maybeRerunSearch);
+el("rerank").addEventListener("change", maybeRerunSearch);
+
+/* -------------------------------------------------------------- search */
+function buildSearchPayload() {
+  const payload = {
+    query: el("query").value.trim(),
+    top_k: Number(el("top-k").value),
+    rerank: el("rerank").checked,
+    channels: channelsForMode(state.mode),
+  };
+  if (state.videoId) payload.video_id = state.videoId;
+  return payload;
+}
+
 function clipUrl(hit) {
   const id = encodeURIComponent(hit.video_id);
   return `/clips/${id}?start=${hit.start_s}&end=${hit.end_s}`;
@@ -237,13 +463,20 @@ function clipUrl(hit) {
 
 function renderResults(hits) {
   if (!hits.length) {
-    results.innerHTML = '<p class="muted">No matching clips.</p>';
+    const alternateMode = state.mode === "speech" ? "Both" : state.mode === "both" ? "Speech" : "Both";
+    results.innerHTML = `
+      <div class="empty-state">
+        <strong>No matching moments</strong>
+        Try a broader phrase, remove the video scope, or switch to ${alternateMode}.
+      </div>`;
     return;
   }
+
   results.innerHTML = hits
     .map((hit) => {
       const caption = hit.caption || {};
       const url = clipUrl(hit);
+      const sourceName = videoNameFor(hit.video_id);
       const chips = (hit.matched_by || [])
         .map((tag) => `<span class="chip">${esc(tag)}</span>`)
         .join("");
@@ -262,7 +495,7 @@ function renderResults(hits) {
         .filter(Boolean)
         .join(" · ");
       const transcript = hit.transcript
-        ? `<blockquote class="transcript">🔊 "${esc(hit.transcript)}"</blockquote>`
+        ? `<blockquote class="transcript">"${esc(hit.transcript)}"</blockquote>`
         : "";
       const spoken = (hit.matched_words || [])
         .map((word) => `<span class="chip speech">${esc(word)}</span>`)
@@ -271,13 +504,15 @@ function renderResults(hits) {
         ? `<p class="summary">${esc(caption.summary)}</p>`
         : transcript
           ? `<p class="summary muted">Spoken moment (visual caption unavailable)</p>`
-          : `<p class="summary">${esc("(no caption)")}</p>`;
+          : `<p class="summary">(no caption)</p>`;
+
       return `
         <article class="result-card">
           <video controls preload="none" src="${url}"></video>
           <div>
+            <h3 class="result-source" title="${esc(sourceName || "Unknown source")}">${esc(sourceName || "Unknown source")}</h3>
             <div class="result-title">
-              <span class="time-range">${fmtClock(hit.start_s)} – ${fmtClock(hit.end_s)}</span>
+              <span class="time-range">${fmtClock(hit.start_s)} → ${fmtClock(hit.end_s)}</span>
               <span class="score">score ${Number(hit.score).toFixed(3)}</span>
               <div class="chips">${chips}</div>
             </div>
@@ -296,40 +531,79 @@ function renderResults(hits) {
     .join("");
 }
 
-el("ask-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
+async function runSearch() {
   const query = el("query").value.trim();
-  if (!query) return;
+  if (!query) {
+    el("query").focus();
+    return;
+  }
+  if (state.searching) return;
 
-  const payload = {
-    query,
-    top_k: Number(el("top-k").value),
-    rerank: el("rerank").checked,
-  };
-  if (videoFilter.value) payload.video_id = videoFilter.value;
-
+  const payload = buildSearchPayload();
+  const snapshot = currentSearchSnapshot();
   const button = el("ask-button");
+  state.searching = true;
+  state.hasSearched = true;
+  state.pendingRerun = false;
   button.disabled = true;
   askStatus.textContent = "Searching…";
-  results.innerHTML = "";
+  results.innerHTML = '<div class="empty-state">Searching the library…</div>';
   const started = performance.now();
+
   try {
     const data = await api("/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const elapsed = Math.round(performance.now() - started);
-    askStatus.textContent = `${data.results.length} result(s) in ${elapsed} ms`;
-    renderResults(data.results);
+    if (!snapshotsEqual(snapshot, currentSearchSnapshot())) {
+      state.pendingRerun = true;
+    } else {
+      const elapsed = Math.round(performance.now() - started);
+      askStatus.textContent = `${data.results.length} result(s) in ${elapsed} ms`;
+      renderResults(data.results);
+    }
   } catch (err) {
-    askStatus.textContent = "";
-    toast(err.message);
+    if (snapshotsEqual(snapshot, currentSearchSnapshot())) {
+      askStatus.textContent = "";
+      results.innerHTML = `
+        <div class="empty-state">
+          <strong>Search failed</strong>
+          ${esc(err.message)}
+        </div>`;
+      toast(err.message);
+    }
   } finally {
+    state.searching = false;
     button.disabled = false;
+    if (state.pendingRerun) {
+      state.pendingRerun = false;
+      if (el("query").value.trim()) {
+        runSearch();
+      } else {
+        askStatus.textContent = "";
+        showInitialHint();
+      }
+    }
   }
+}
+
+el("ask-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  closeVideoPopover();
+  runSearch();
 });
 
+function showInitialHint() {
+  results.innerHTML = `
+    <div class="empty-state">
+      <strong>Search video moments</strong>
+      Describe what happens on screen, or ask for spoken words.
+    </div>`;
+}
+
 /* -------------------------------------------------------------- startup */
+updateScopeUI();
+showInitialHint();
 loadVideos();
 setInterval(loadVideos, 2500);

@@ -1,0 +1,6 @@
+Translate the search phrase below into natural Hindi for a speech search index.
+
+Phrase: {query}
+
+Return only the Hindi translation. Do not add quotes, transliteration, labels,
+or explanation.

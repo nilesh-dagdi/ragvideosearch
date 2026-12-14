@@ -11,11 +11,13 @@ from sceneseek.models.ollama_vlm import OllamaVLM
 from sceneseek.models.prompts import (
     CAPTION_PROMPT,
     RERANK_PROMPT,
+    TRANSLATE_PROMPT,
     load_prompt,
     prompt_version,
 )
 from sceneseek.models.siglip import RemoteSiglipEmbedder
 from sceneseek.models.transcribe import RemoteTranscriber
+from sceneseek.models.translate import OllamaSpeechTranslator
 
 
 @dataclass
@@ -24,6 +26,7 @@ class ModelBundle:
     text_embedder: RemoteBgeEmbedder
     captioner: OllamaVLM
     reranker: OllamaVLM
+    speech_translator: OllamaSpeechTranslator
     embed_client: RemoteHttpClient
     vlm_client: RemoteHttpClient
     caption_prompt_version: str
@@ -60,6 +63,12 @@ def build_models(settings: Settings) -> ModelBundle:
         concurrency=settings.vlm.concurrency,
         keep_alive=settings.vlm.keep_alive,
     )
+    speech_translator = OllamaSpeechTranslator(
+        vlm_client,
+        model=settings.vlm.model,
+        prompt=load_prompt(TRANSLATE_PROMPT),
+        keep_alive=settings.vlm.keep_alive,
+    )
     asr_client: RemoteHttpClient | None = None
     transcriber: RemoteTranscriber | None = None
     if settings.asr.enabled:
@@ -78,6 +87,7 @@ def build_models(settings: Settings) -> ModelBundle:
         text_embedder=text_embedder,
         captioner=vlm,
         reranker=vlm,
+        speech_translator=speech_translator,
         embed_client=embed_client,
         vlm_client=vlm_client,
         caption_prompt_version=prompt_version(CAPTION_PROMPT),

@@ -78,4 +78,5 @@ def build_search_engine(context: AppContext, index_version: str) -> SearchEngine
         text_embedder=context.models.text_embedder,
         reranker=context.models.reranker,
         index_version=index_version,
+        speech_translator=getattr(context.models, "speech_translator", None),
     )

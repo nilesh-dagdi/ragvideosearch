@@ -67,6 +67,15 @@ async def make_index_env(
         paths={"data_dir": str(tmp_path)},
         segmentation={"vector_mode": vector_mode},
         index={"max_failed_ratio": max_failed_ratio},
+        # Tests exercise plumbing, not calibrated thresholds; disable the
+        # precision gates so deterministic fake vectors still return hits.
+        search={
+            "speech_enabled": False,
+            "visual_min_score": 0.0,
+            "caption_min_score": 0.0,
+            "min_score": 0.0,
+            "rerank_min_prob": 0.0,
+        },
     )
     settings.ensure_dirs()
 

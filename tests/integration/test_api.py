@@ -26,6 +26,7 @@ class FakeVectors:
         self.deleted: list[str] = []
         self.ping_result = True
         self.hits: list[SegmentHit] = []
+        self.speech_calls = 0
 
     async def search_segments(self, **_: Any) -> list[SegmentHit]:
         return list(self.hits)
@@ -39,6 +40,7 @@ class FakeVectors:
         return []
 
     async def search_speech(self, **_: Any) -> list[Any]:
+        self.speech_calls += 1
         return []
 
     async def count_speech(self, **_: Any) -> int:
@@ -82,6 +84,7 @@ class FakeModels:
         self.text_embedder = FakeTextEmbedder()
         self.captioner = FakeCaptioner()
         self.reranker = FakeReranker()
+        self.speech_translator = None
         self.caption_prompt_version = "test"
         self.embed_client = FakeHttp()
         self.vlm_client = FakeHttp()
