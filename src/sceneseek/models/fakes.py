@@ -13,7 +13,14 @@ from collections.abc import Sequence
 import numpy as np
 from numpy.typing import NDArray
 
-from sceneseek.domain.models import Caption, Person, SegmentFrames, Transcript, Word
+from sceneseek.domain.models import (
+    Caption,
+    Person,
+    RerankJudgment,
+    SegmentFrames,
+    Transcript,
+    Word,
+)
 from sceneseek.models.base import FloatMatrix
 
 
@@ -140,6 +147,28 @@ class FakeReranker:
             digest = hashlib.sha256(f"{query}|{item.video_id}|{item.index}".encode()).digest()
             scores.append(digest[0] / 255.0)
         return scores
+
+    async def score_evidence(
+        self,
+        query: str,
+        items: Sequence[SegmentFrames],
+        *,
+        rewrites: Sequence[str] = (),
+    ) -> list[RerankJudgment]:
+        scores = await self.score(query, items)
+        return [
+            RerankJudgment(
+                status="ok" if score >= 0.5 else "rejected",
+                match=score >= 0.5,
+                reported_confidence=score,
+                probability=score,
+                probability_source="reported",
+                calibrated=False,
+                reason="fake structured rerank",
+                evidence=[],
+            )
+            for score in scores
+        ]
 
 
 class FakeTranscriber:

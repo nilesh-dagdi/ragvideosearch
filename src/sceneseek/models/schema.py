@@ -54,3 +54,26 @@ def caption_schema() -> dict[str, Any]:
         ],
         "additionalProperties": False,
     }
+
+
+def rerank_schema() -> dict[str, Any]:
+    evidence: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "timestamp": {"type": "number"},
+            "observation": {"type": "string", "maxLength": 240},
+        },
+        "required": ["timestamp", "observation"],
+        "additionalProperties": False,
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "match": {"type": "boolean"},
+            "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "reason": {"type": "string", "maxLength": 240},
+            "evidence": {"type": "array", "items": evidence, "maxItems": 4},
+        },
+        "required": ["match", "confidence", "reason", "evidence"],
+        "additionalProperties": False,
+    }

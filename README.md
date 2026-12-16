@@ -34,9 +34,45 @@ channel is searched only for quotes, speech verbs, or an explicit `channels` ove
 
 ## Precision gating and calibration
 
-Search confidence is absolute, not rank-relative. RRF is used only to build candidates;
-each candidate is then gated on its **raw** cosine score and mapped to `[0, 1]` with
-per-channel bounds before reranking:
+In the default `legacy` pipeline, RRF is used only to build candidates; each candidate is
+then gated on its **raw** cosine score and mapped to `[0, 1]` with per-channel bounds before
+reranking. In `calibrated` mode, the score pools and agreement-fusion pipeline below replace
+that saturation path:
+
+### Candidate recall
+
+By default (`search.candidate_exact: true`) the engine counts segments for the scoped
+`index_version` and, when the corpus is at or below
+`search.candidate_exact_max_segments` (default `10000`), runs an exact Qdrant scan with
+the per-modality gates instead of a fixed `candidate_k` top-K. This removes the top-K
+recall cutoff that could drop a genuine segment before reranking. Larger corpora fall
+back to a deeper ANN prefetch controlled by `search.candidate_deep_k` (default `200`).
+Exact scans cost more Qdrant time but scale with the corpus; lower the threshold or
+disable exact mode if latency matters more than recall.
+
+### Opt-in calibrated visual/caption pipeline
+
+The default `search.pipeline: legacy` preserves current production behavior. Setting
+`search.pipeline: calibrated` activates a separate ranking path:
+
+1. retrieve visual and caption candidates independently and union them by segment ID;
+2. preserve raw scores and modality availability (a missing score is never replaced by `0`);
+3. calculate visual and caption median/MAD statistics over the complete retrieved union;
+4. calibrate each modality using absolute cosine plus a bounded robust z-score;
+5. combine calibrated scores with agreement bonus:
+   `min(max(a,b) + agreement_weight*min(a,b), score_cap)`;
+6. select up to `search.rerank_count` candidates;
+7. ask **one** configured VLM to judge 8–10 timestamped frames and return structured JSON;
+8. apply the provisional `search.final_min_score` no-match gate, preserving the existing
+   speech channel unchanged during this first phase.
+
+In exact mode, the full corpus is used for both modality score pools before calibration.
+`search.max_candidate_pool` defaults to `0`; if set, it is applied only **after**
+calibration, never before computing the statistics.
+
+The initial constants are starting points, not proven probabilities. Keep query-type
+weights disabled until agreement fusion is validated, and tune model confidence with
+labeled validation data before enabling `rerank_confidence_mode: logit`.
 
 - `search.visual_min_score` / `search.caption_min_score` — independent gates for SigLIP
   (visual) and BGE-M3 (caption). Their cosine scales are not comparable, so they are never
@@ -48,12 +84,21 @@ per-channel bounds before reranking:
   gap. Measure on your own corpus and adjust.
 - `search.min_score` — minimum blended score after optional rerank.
 - `search.rerank_min_prob` — drop a hit when the VLM's P(yes) is below this.
-- `search.rerank_count` — `0` reranks `max(rerank_k, top_k)` **eligible** candidates, so a
-  `top_k=10` request is never silently reduced to 3. A positive value is an explicit cap.
+- `search.rerank_count` — default `30` caps VLM rerank to the top 30 eligible candidates
+  (visual-only candidates in legacy mode; fused visual+caption candidates in calibrated
+  mode). `0` reranks `max(rerank_k, top_k)`, so a `top_k=10` request is never
+  silently reduced to 3; raise the cap for deeper recall at the cost of VLM latency.
   When reranking is enabled, only hits the reranker actually scored are returned, so
   candidates outside the budget are dropped rather than surfaced unvalidated; returning
   fewer than `top_k` is intentional.
-- Pre-gating runs before VLM rerank, so irrelevant candidates never consume inference.
+- In legacy mode, pre-gating runs before VLM rerank, so irrelevant candidates never
+  consume inference. Calibrated mode deliberately retrieves the full candidate union
+  before applying the final gate.
+
+Every hit also includes a `breakdown` array (`step`, `formula`, `value`, `inputs`, `note`)
+covering retrieval rank, per-modality cosine, normalization, gate, rerank blend, channel
+RRF, and adjacent merge. The UI renders this as a collapsible **Why this clip?** panel,
+and the same data is returned by `POST /search`.
 
 A query with no candidate above the gates returns `[]` instead of a full list of
 confident-looking clips. These are search-only settings: no re-index and no

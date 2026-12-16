@@ -33,5 +33,6 @@ async def search(request: Request, body: SearchRequest) -> SearchResponse:
         top_k=body.top_k,
         rerank=body.rerank,
         channels=body.channels,
+        debug=body.debug,
     )
     return SearchResponse(query=body.query, results=hits)

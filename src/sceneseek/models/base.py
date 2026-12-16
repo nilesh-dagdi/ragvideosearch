@@ -12,7 +12,7 @@ from typing import Protocol, runtime_checkable
 import numpy as np
 from numpy.typing import NDArray
 
-from sceneseek.domain.models import Caption, SegmentFrames, Transcript
+from sceneseek.domain.models import Caption, RerankJudgment, SegmentFrames, Transcript
 
 FloatMatrix = NDArray[np.float32]
 
@@ -60,6 +60,21 @@ class Reranker(Protocol):
 
     async def score(self, query: str, items: Sequence[SegmentFrames]) -> list[float]:
         """Return a relevance score in [0, 1] per item."""
+        ...
+
+
+@runtime_checkable
+class StructuredReranker(Protocol):
+    """Optional structured VLM reranker port used by the calibrated pipeline."""
+
+    async def score_evidence(
+        self,
+        query: str,
+        items: Sequence[SegmentFrames],
+        *,
+        rewrites: Sequence[str] = (),
+    ) -> list[RerankJudgment]:
+        """Return one structured judgment per input segment."""
         ...
 
 

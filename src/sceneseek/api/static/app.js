@@ -461,6 +461,68 @@ function clipUrl(hit) {
   return `/clips/${id}?start=${hit.start_s}&end=${hit.end_s}`;
 }
 
+function fmtScore(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(4) : "—";
+}
+
+function fmtInputs(inputs) {
+  const entries = Object.entries(inputs || {});
+  if (!entries.length) return "";
+  return entries.map(([key, value]) => `${esc(key)}=${esc(fmtScore(value))}`).join(" · ");
+}
+
+function renderBreakdown(hit) {
+  const steps = Array.isArray(hit.breakdown) ? hit.breakdown : [];
+  let rows;
+  if (steps.length) {
+    rows = steps
+      .map((step) => {
+        const status = step.status || "info";
+        const inputs = fmtInputs(step.inputs);
+        return `
+          <li class="score-step">
+            <div class="score-step-head">
+              <span class="score-step-name">${esc(step.step)}</span>
+              <span class="score-step-value">${esc(fmtScore(step.value))}</span>
+              <span class="gate ${esc(status)}">${esc(status)}</span>
+            </div>
+            <div class="score-step-formula">${esc(step.formula)}</div>
+            ${inputs ? `<div class="score-inputs">${inputs}</div>` : ""}
+          </li>`;
+      })
+      .join("");
+  } else {
+    const entries = Object.entries(hit.explain || {});
+    rows = entries.length
+      ? entries
+          .map(
+            ([key, value]) => `
+              <li class="score-step">
+                <div class="score-step-head">
+                  <span class="score-step-name">${esc(key)}</span>
+                  <span class="score-step-value">${esc(fmtScore(value))}</span>
+                </div>
+              </li>`,
+          )
+          .join("")
+      : '<li class="score-step"><span class="score-step-name">No scoring details available.</span></li>';
+  }
+  const matched = (hit.matched_by || []).join(", ");
+  return `
+    <details class="score-log">
+      <summary>
+        <span>Why this clip?</span>
+        <span class="score-summary-value">score ${esc(fmtScore(hit.score))}</span>
+      </summary>
+      <ol class="score-steps">${rows}</ol>
+      <div class="score-final">
+        Final score <strong>${esc(fmtScore(hit.score))}</strong>
+        ${matched ? ` · matched by ${esc(matched)}` : ""}
+      </div>
+    </details>`;
+}
+
 function renderResults(hits) {
   if (!hits.length) {
     const alternateMode = state.mode === "speech" ? "Both" : state.mode === "both" ? "Speech" : "Both";
@@ -521,6 +583,7 @@ function renderResults(hits) {
             ${spoken ? `<div class="chips">${spoken}</div>` : ""}
             ${tags ? `<div class="chips">${tags}</div>` : ""}
             ${meta ? `<div class="caption-meta">${meta}</div>` : ""}
+            ${renderBreakdown(hit)}
             <div class="actions">
               <a href="${url}" download>Download clip</a>
               <a href="${url}" target="_blank" rel="noreferrer">Open clip</a>

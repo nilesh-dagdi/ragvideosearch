@@ -7,9 +7,9 @@ must not import any infrastructure (no qdrant, httpx, torch, ...).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 VideoStatus = Literal["queued", "processing", "ready", "failed", "reindexing"]
 MatchedBy = Literal["visual", "caption", "fusion", "rerank", "speech"]
@@ -101,6 +101,64 @@ class Segment(BaseModel):
         return self
 
 
+class RerankEvidence(BaseModel):
+    """One visible-frame observation returned by the structured reranker."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp_s: float = Field(ge=0)
+    observation: str = Field(min_length=1)
+
+
+RerankStatus = Literal[
+    "ok",
+    "rejected",
+    "malformed",
+    "timeout",
+    "error",
+    "missing_frames",
+    "not_reranked",
+    "skipped",
+]
+
+
+class RerankJudgment(BaseModel):
+    """Structured output from the single VLM reranker.
+
+    A model-reported confidence is intentionally not labeled calibrated. Use
+    ``probability_source`` to distinguish raw text confidence from logprob evidence.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: RerankStatus
+    match: bool | None = None
+    reported_confidence: float | None = Field(default=None, ge=0, le=1)
+    probability: float | None = Field(default=None, ge=0, le=1)
+    probability_source: Literal["reported", "logprob", "none"] = "none"
+    calibrated: bool = False
+    reason: str | None = None
+    evidence: list[RerankEvidence] = Field(default_factory=list)
+    error: str | None = None
+
+
+class ScoreStep(BaseModel):
+    """One human-readable step in the scoring pipeline.
+
+    ``breakdown`` on :class:`SearchHit` is an ordered list of these so a client
+    can show exactly how the final score was produced: raw signals, the formula
+    applied, the config constants it used, and whether a gate passed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    step: str
+    formula: str
+    value: float
+    inputs: dict[str, float] = Field(default_factory=dict)
+    status: Literal["pass", "fail", "info"] = "info"
+
+
 class SearchHit(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -113,8 +171,17 @@ class SearchHit(BaseModel):
     caption: Caption | None = None
     matched_by: list[MatchedBy] = Field(default_factory=list)
     explain: dict[str, float] = Field(default_factory=dict)
+    breakdown: list[ScoreStep] = Field(default_factory=list)
     transcript: str | None = None
     matched_words: list[str] = Field(default_factory=list)
+    diagnostics: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_without_empty_debug(self, handler: Any) -> dict[str, Any]:
+        data = dict(handler(self))
+        if self.diagnostics is None:
+            data.pop("diagnostics", None)
+        return data
 
 
 class Word(BaseModel):

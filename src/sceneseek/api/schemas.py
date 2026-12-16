@@ -53,6 +53,7 @@ class SearchRequest(BaseModel):
     top_k: int | None = Field(default=None, ge=1, le=50)
     rerank: bool | None = None
     channels: list[Literal["visual", "speech"]] | None = None
+    debug: bool = False
 
 
 class SearchResponse(BaseModel):

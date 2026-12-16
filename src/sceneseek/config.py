@@ -22,6 +22,10 @@ from pydantic_settings import (
 
 VectorMode = Literal["mean", "per_frame"]
 QueueBackend = Literal["background", "arq"]
+PipelineMode = Literal["legacy", "calibrated"]
+QueryType = Literal["object_action", "emotion_event", "unknown"]
+RerankErrorPolicy = Literal["drop", "retrieval_only"]
+RerankConfidenceMode = Literal["heuristic", "logit"]
 
 
 class _Section(BaseModel):
@@ -127,12 +131,22 @@ class IndexConfig(_Section):
 
 class SearchConfig(_Section):
     candidate_k: int = Field(default=30, ge=1)
+    # Exact candidate retrieval: for corpora at or below
+    # `candidate_exact_max_segments`, every segment passing a per-modality gate
+    # is scored instead of only the per-modality top `candidate_k`. This removes
+    # the top-K recall cutoff entirely. Above the threshold the engine falls back
+    # to a deeper ANN prefetch (`candidate_deep_k`).
+    candidate_exact: bool = True
+    candidate_exact_max_segments: int = Field(default=10_000, ge=1)
+    candidate_deep_k: int = Field(default=200, ge=1)
     rerank: bool = True
     # `rerank_k` is a floor: with `rerank_count == 0` the engine reranks
     # ``max(rerank_k, requested top_k)`` eligible candidates so a top_k of 10 is
     # never silently pruned to 3. Set `rerank_count > 0` for an explicit cap.
+    # The default caps reranking at 30 eligible candidates: raising it lets
+    # deeper candidates survive but costs VLM latency.
     rerank_k: int = Field(default=3, ge=1)
-    rerank_count: int = Field(default=0, ge=0)
+    rerank_count: int = Field(default=30, ge=0)
     rerank_weight: float = Field(default=0.6, ge=0, le=1)
     rerank_min_prob: float = Field(default=0.5, ge=0, le=1)
     min_score: float = Field(default=0.25, ge=0, le=1)
@@ -155,6 +169,47 @@ class SearchConfig(_Section):
     lexical_candidates: int = Field(default=20, ge=1)
     speech_query_aliases: bool = True
     speech_translate: bool = False
+    # Scoring pipeline. The calibrated path is opt-in until evaluation improves.
+    pipeline: PipelineMode = "legacy"
+    # Candidate calibration. In exact mode, visual/caption statistics are
+    # computed on the complete raw score pools before top-K truncation. Missing
+    # modality scores stay unavailable and are never treated as zero.
+    visual_baseline: float = Field(default=0.09, ge=-1.0, le=1.0)
+    visual_alpha: float = Field(default=40.0, ge=0.0)
+    caption_baseline: float = Field(default=0.58, ge=-1.0, le=1.0)
+    caption_alpha: float = Field(default=15.0, ge=0.0)
+    relative_score_beta: float = Field(default=0.4, ge=0.0)
+    calibration_epsilon: float = Field(default=0.01, gt=0.0)
+    calibration_z_min: float = Field(default=-3.0, ge=-20.0, le=-1.0)
+    calibration_z_max: float = Field(default=6.0, gt=0.0)
+    # Initial fusion deliberately uses equal modality weights. Query-type weights
+    # remain available for a separate ablation after base fusion is validated.
+    visual_fusion_weight: float = Field(default=1.0, ge=0.0)
+    caption_fusion_weight: float = Field(default=1.0, ge=0.0)
+    fusion_agreement_weight: float = Field(default=0.25, ge=0.0)
+    fusion_score_cap: float = Field(default=0.98, gt=0.0, le=1.0)
+    query_type_weighting: bool = False
+    object_action_visual_weight: float = Field(default=1.0, ge=0.0)
+    object_action_caption_weight: float = Field(default=0.8, ge=0.0)
+    emotion_event_visual_weight: float = Field(default=0.7, ge=0.0)
+    emotion_event_caption_weight: float = Field(default=1.0, ge=0.0)
+    unknown_visual_weight: float = Field(default=1.0, ge=0.0)
+    unknown_caption_weight: float = Field(default=1.0, ge=0.0)
+    # Optional post-calibration candidate limit. 0 keeps the full union.
+    max_candidate_pool: int = Field(default=0, ge=0)
+    # Structured reranking. Exactly one configured VLM remains the judge.
+    rerank_structured: bool = True
+    rerank_frames: int = Field(default=10, ge=1, le=12)
+    rerank_frame_multiplier: int = Field(default=2, ge=1, le=4)
+    rerank_frame_min_diff: float = Field(default=0.015, ge=0.0, le=1.0)
+    rerank_temperature: float = Field(default=3.0, gt=0.0)
+    # `heuristic` intentionally avoids treating model confidence as calibrated.
+    rerank_confidence_mode: RerankConfidenceMode = "heuristic"
+    retrieval_final_weight: float = Field(default=0.35, ge=0.0, le=1.0)
+    rerank_final_weight: float = Field(default=0.65, ge=0.0, le=1.0)
+    final_min_score: float = Field(default=0.45, ge=0.0, le=1.0)
+    rerank_error_policy: RerankErrorPolicy = "drop"
+    include_unreranked_in_results: bool = False
 
 
 class ClipsConfig(_Section):

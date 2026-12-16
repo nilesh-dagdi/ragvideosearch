@@ -65,11 +65,18 @@ index:
 
 search:
   candidate_k: 30
+  # Exact candidate retrieval removes the top-K recall cutoff: at or below
+  # candidate_exact_max_segments every segment passing a per-modality gate is
+  # scored; above it the engine falls back to candidate_deep_k ANN results.
+  candidate_exact: true
+  candidate_exact_max_segments: 10000
+  candidate_deep_k: 200
   rerank: true
-  # rerank_k is a floor; rerank_count=0 reranks max(rerank_k, top_k) eligible
-  # candidates. Set rerank_count>0 for an explicit cap.
+  # rerank_k is a floor; rerank_count caps how many eligible candidates are
+  # reranked. 0 reranks max(rerank_k, top_k). 30 lets deeper candidates survive
+  # at the cost of VLM latency.
   rerank_k: 3
-  rerank_count: 0
+  rerank_count: 30
   rerank_weight: 0.6
   rerank_min_prob: 0.5
   min_score: 0.25
@@ -96,6 +103,46 @@ search:
   # translation fallback covers arbitrary phrases but adds ~4-8s per query.
   speech_query_aliases: true
   speech_translate: false
+  # Opt-in calibrated scoring pipeline. Keep legacy as default until rerank
+  # latency and no-match behavior are validated on the target corpus.
+  pipeline: legacy
+  # Exact-calibrated path first retrieves raw visual and caption scores for the
+  # complete candidate union. Missing modality scores are unavailable, never zero.
+  visual_baseline: 0.09
+  visual_alpha: 40.0
+  caption_baseline: 0.58
+  caption_alpha: 15.0
+  relative_score_beta: 0.4
+  calibration_epsilon: 0.01
+  calibration_z_min: -3.0
+  calibration_z_max: 6.0
+  # Start with equal weights; query-type weighting is a separate ablation.
+  visual_fusion_weight: 1.0
+  caption_fusion_weight: 1.0
+  fusion_agreement_weight: 0.25
+  fusion_score_cap: 0.98
+  query_type_weighting: false
+  object_action_visual_weight: 1.0
+  object_action_caption_weight: 0.8
+  emotion_event_visual_weight: 0.7
+  emotion_event_caption_weight: 1.0
+  unknown_visual_weight: 1.0
+  unknown_caption_weight: 1.0
+  # 0 means no post-calibration truncation before selecting rerank candidates.
+  max_candidate_pool: 0
+  # Exactly one configured VLM performs structured frame-level reranking.
+  rerank_structured: true
+  rerank_frames: 10
+  rerank_frame_multiplier: 2
+  rerank_frame_min_diff: 0.015
+  rerank_temperature: 3.0
+  rerank_confidence_mode: heuristic
+  retrieval_final_weight: 0.35
+  rerank_final_weight: 0.65
+  # Provisional evaluation threshold; tune using labeled validation data.
+  final_min_score: 0.45
+  rerank_error_policy: drop
+  include_unreranked_in_results: false
 
 clips:
   pad_s: 0.5

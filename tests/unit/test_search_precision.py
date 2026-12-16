@@ -55,6 +55,12 @@ class StubVectors:
         values.sort(key=lambda item: -item[1])
         return [_segment_hit(cand, value) for cand, value in values]
 
+    async def count_segments(self, **_: Any) -> int:
+        return len(self._candidates)
+
+    async def count_frames(self, **_: Any) -> int:
+        return len(self._candidates) * 5
+
     async def search_speech(self, *, vector: Any, **_: Any) -> list[SpeechHit]:
         self.speech_calls += 1
         self.speech_vectors.append(vector)
@@ -391,6 +397,10 @@ async def test_genuine_speech_match_keeps_calibrated_score() -> None:
     assert hits[0].matched_by == ["speech"]
     assert hits[0].score == pytest.approx(0.70)
     assert hits[0].explain["speech_semantic"] == pytest.approx(0.70)
+    steps = {step.step: step for step in hits[0].breakdown}
+    assert steps["2. Speech semantic"].value == pytest.approx(0.70)
+    assert steps["7. Speech floor gate"].status == "pass"
+    assert steps["6. Final score"].value == pytest.approx(hits[0].score)
 
 
 @pytest.mark.asyncio

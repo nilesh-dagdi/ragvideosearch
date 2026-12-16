@@ -251,3 +251,126 @@ def test_prompt_version_is_stable() -> None:
     version = prompt_version("caption_v1")
     assert version.startswith("caption_v1-")
     assert version == prompt_version("caption_v1")
+
+
+def _structured_rerank_content() -> str:
+    return json.dumps(
+        {
+            "match": True,
+            "confidence": 0.91,
+            "reason": "A red object is clearly visible.",
+            "evidence": [
+                {
+                    "timestamp": 1.2,
+                    "observation": "A red object is visible on the ground.",
+                }
+            ],
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_ollama_structured_rerank_prefers_boolean_logprobs() -> None:
+    response = {
+        "message": {
+            "content": _structured_rerank_content(),
+            "logprobs": [
+                {
+                    "token": "true",
+                    "logprob": math.log(0.92),
+                    "top_logprobs": [
+                        {"token": "true", "logprob": math.log(0.92)},
+                        {"token": "false", "logprob": math.log(0.08)},
+                    ],
+                }
+            ],
+        }
+    }
+    stub = StubPoster({"/api/chat": response})
+    vlm = OllamaVLM(
+        stub,
+        model="m",
+        caption_prompt="cap",
+        rerank_prompt="r",
+        rerank_structured_prompt="Query: {query}",
+    )
+
+    judgments = await vlm.score_evidence("a red screen", [_segment()])
+    judgment = judgments[0]
+    assert judgment.status == "ok"
+    assert judgment.match is True
+    assert judgment.probability == pytest.approx(0.92)
+    assert judgment.probability_source == "logprob"
+    assert judgment.calibrated is False
+    assert judgment.evidence[0].timestamp_s == pytest.approx(1.2)
+    path, payload = stub.calls[0]
+    assert path == "/api/chat"
+    assert payload["format"]["properties"]["match"]["type"] == "boolean"
+    assert payload["logprobs"] is True
+    assert len(payload["messages"][0]["images"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_ollama_structured_rerank_reports_model_confidence_as_uncalibrated() -> None:
+    stub = StubPoster({"/api/chat": {"message": {"content": _structured_rerank_content()}}})
+    vlm = OllamaVLM(
+        stub,
+        model="m",
+        caption_prompt="cap",
+        rerank_prompt="r",
+        rerank_structured_prompt="Query: {query}",
+    )
+
+    judgment = (await vlm.score_evidence("a red screen", [_segment()]))[0]
+    assert judgment.probability == pytest.approx(0.91)
+    assert judgment.probability_source == "reported"
+    assert judgment.calibrated is False
+
+
+@pytest.mark.asyncio
+async def test_ollama_structured_rerank_malformed_output_is_not_rejection() -> None:
+    stub = StubPoster({"/api/chat": {"message": {"content": "not json"}}})
+    vlm = OllamaVLM(
+        stub,
+        model="m",
+        caption_prompt="cap",
+        rerank_prompt="r",
+        rerank_structured_prompt="Query: {query}",
+    )
+
+    judgment = (await vlm.score_evidence("a red screen", [_segment()]))[0]
+    assert judgment.status == "malformed"
+    assert judgment.match is None
+
+
+@pytest.mark.asyncio
+async def test_ollama_structured_rerank_timeout_is_error() -> None:
+    poster = RaisingPoster(httpx.ReadTimeout("slow structured rerank"))
+    vlm = OllamaVLM(
+        poster,
+        model="m",
+        caption_prompt="cap",
+        rerank_prompt="r",
+        rerank_structured_prompt="Query: {query}",
+    )
+
+    judgment = (await vlm.score_evidence("a red screen", [_segment()]))[0]
+    assert judgment.status == "timeout"
+    assert judgment.match is None
+
+
+@pytest.mark.asyncio
+async def test_ollama_structured_rerank_without_frames_does_not_call_model() -> None:
+    stub = StubPoster({})
+    vlm = OllamaVLM(
+        stub,
+        model="m",
+        caption_prompt="cap",
+        rerank_prompt="r",
+        rerank_structured_prompt="Query: {query}",
+    )
+    empty = SegmentFrames("v1", 0, 0.0, 1.0, ())
+
+    judgment = (await vlm.score_evidence("a red screen", [empty]))[0]
+    assert judgment.status == "missing_frames"
+    assert stub.calls == []

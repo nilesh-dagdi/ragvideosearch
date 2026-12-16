@@ -6,6 +6,7 @@ import asyncio
 import time
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -15,11 +16,35 @@ from numpy.typing import NDArray
 
 from sceneseek.config import Settings
 from sceneseek.domain.errors import InvalidInputError, NotFoundError
-from sceneseek.domain.models import Caption, MatchedBy, SearchHit, SegmentFrames, Word
-from sceneseek.ingest.frames import sample_segment_frames
+from sceneseek.domain.models import (
+    Caption,
+    MatchedBy,
+    RerankJudgment,
+    ScoreStep,
+    SearchHit,
+    SegmentFrames,
+    Word,
+)
+from sceneseek.ingest.frames import sample_rerank_segment_frames, sample_segment_frames
 from sceneseek.metrics import observe_search
-from sceneseek.models.base import ImageEmbedder, Reranker, SpeechTranslator, TextEmbedder
+from sceneseek.models.base import (
+    ImageEmbedder,
+    Reranker,
+    SpeechTranslator,
+    StructuredReranker,
+    TextEmbedder,
+)
+from sceneseek.pipeline.calibration import (
+    CalibrationParams,
+    ModalityScore,
+    blend_final_scores,
+    calibrate_modality,
+    clamp01,
+    fuse_modalities,
+    temperature_scaled_probability,
+)
 from sceneseek.pipeline.indexing import compute_speech_version
+from sceneseek.pipeline.query_intent import classify_query
 from sceneseek.pipeline.speech import refine_span, tokenize
 from sceneseek.pipeline.speech_aliases import speech_query_expansions
 from sceneseek.store.metadata import MetadataStore, SegmentRow, SpeechSearchHit
@@ -27,6 +52,23 @@ from sceneseek.store.vector import FrameHit, QdrantVectorStore, SegmentHit, Spee
 
 SearchStrategy = Literal["fusion", "visual", "caption", "per_frame"]
 Channel = Literal["visual", "speech"]
+
+
+@dataclass(slots=True)
+class _CalibratedCandidate:
+    hit: SegmentHit
+    visual_raw: float | None
+    caption_raw: float | None
+    visual_score: ModalityScore | None = None
+    caption_score: ModalityScore | None = None
+    retrieval_score: float = 0.0
+    visual_rank: int | None = None
+    caption_rank: int | None = None
+    contributing_modalities: tuple[str, ...] = ()
+    rerank_judgment: RerankJudgment | None = None
+    final_score: float | None = None
+    rejection_reason: str | None = None
+
 
 logger = structlog.get_logger(__name__)
 
@@ -52,6 +94,24 @@ _SPEECH_HINTS = (
     "बोल",
     "कह",
 )
+
+
+def _step(
+    step: str,
+    formula: str,
+    value: float,
+    *,
+    inputs: dict[str, float] | None = None,
+    status: Literal["pass", "fail", "info"] = "info",
+) -> ScoreStep:
+    """Build one ordered scoring-log entry for a :class:`SearchHit`."""
+    return ScoreStep(
+        step=step,
+        formula=formula,
+        value=float(value),
+        inputs={key: float(val) for key, val in (inputs or {}).items()},
+        status=status,
+    )
 
 
 def normalize_query(query: str) -> str:
@@ -129,12 +189,16 @@ def _best_lexical_hits(lists: Sequence[Sequence[SpeechSearchHit]]) -> list[Speec
     return list(best.values())
 
 
-def _merge_pair(current: SearchHit, hit: SearchHit) -> SearchHit:
+def _merge_pair(
+    current: SearchHit, hit: SearchHit, *, merge_gap_s: float, max_clip_s: float
+) -> SearchHit:
     best = current if current.score >= hit.score else hit
     explain = dict(best.explain)
-    explain["merged_segments"] = float(
-        int(explain.get("merged_segments", 1)) + int(hit.explain.get("merged_segments", 1))
+    merged_segments = int(explain.get("merged_segments", 1)) + int(
+        hit.explain.get("merged_segments", 1)
     )
+    explain["merged_segments"] = float(merged_segments)
+    explain["merged_source_max_score"] = max(current.score, hit.score)
     ranks = [
         value
         for value in (current.explain.get("fused_rank"), hit.explain.get("fused_rank"))
@@ -146,12 +210,68 @@ def _merge_pair(current: SearchHit, hit: SearchHit) -> SearchHit:
     for mode in hit.matched_by:
         if mode not in matched_by:
             matched_by.append(mode)
+    diagnostics = dict(best.diagnostics or {})
+    if current.diagnostics is not None or hit.diagnostics is not None:
+        def _source(hit_obj: SearchHit) -> dict[str, object]:
+            source = dict(hit_obj.diagnostics or {})
+            source["segment_id"] = hit_obj.segment_id
+            source["start_s"] = hit_obj.start_s
+            source["end_s"] = hit_obj.end_s
+            source["score"] = hit_obj.score
+            return source
+
+        sources: list[dict[str, object]] = []
+        seen_sources: set[str] = set()
+
+        def _add_source(hit_obj: SearchHit) -> None:
+            existing = (hit_obj.diagnostics or {}).get("merged_source_segments")
+            if isinstance(existing, list):
+                for item in existing:
+                    if isinstance(item, dict) and isinstance(item.get("segment_id"), str):
+                        key = str(item["segment_id"])
+                        if key not in seen_sources:
+                            seen_sources.add(key)
+                            sources.append(item)
+                return
+            key = hit_obj.segment_id
+            if key not in seen_sources:
+                seen_sources.add(key)
+                sources.append(_source(hit_obj))
+
+        _add_source(current)
+        _add_source(hit)
+        diagnostics.update(
+            {
+                "merged_segments": float(merged_segments),
+                "merged_source_segments": sources,
+                "merged_source_max_score": max(current.score, hit.score),
+            }
+        )
+    breakdown = [
+        *best.breakdown,
+        _step(
+            "Adjacent-hit merge",
+            (
+                "adjacent hits merged when gap <= merge_gap_s and span <= max_clip_s; "
+                "highest score retained (does not change score)"
+            ),
+            float(merged_segments),
+            inputs={
+                "merged_segments": float(merged_segments),
+                "merge_gap_s": merge_gap_s,
+                "max_clip_s": max_clip_s,
+                "source_max_score": max(current.score, hit.score),
+            },
+        ),
+    ]
     return best.model_copy(
         update={
             "start_s": min(current.start_s, hit.start_s),
             "end_s": max(current.end_s, hit.end_s),
             "matched_by": matched_by,
             "explain": explain,
+            "breakdown": breakdown,
+            "diagnostics": diagnostics if diagnostics else None,
         }
     )
 
@@ -181,7 +301,7 @@ def merge_hits(
                 hit.start_s - current.end_s <= merge_gap_s
                 and candidate_end - min(current.start_s, hit.start_s) <= max_clip_s
             ):
-                current = _merge_pair(current, hit)
+                current = _merge_pair(current, hit, merge_gap_s=merge_gap_s, max_clip_s=max_clip_s)
             else:
                 merged.append(current)
                 current = hit
@@ -244,6 +364,38 @@ class SearchEngine:
         rerank: bool | None = None,
         strategy: SearchStrategy = "fusion",
         channels: Sequence[Channel] | None = None,
+        debug: bool = False,
+        pipeline: Literal["legacy", "calibrated"] | None = None,
+    ) -> list[SearchHit]:
+        selected = pipeline or self._settings.search.pipeline
+        if selected == "calibrated":
+            return await self._search_calibrated(
+                query,
+                video_id=video_id,
+                top_k=top_k,
+                rerank=rerank,
+                strategy=strategy,
+                channels=channels,
+                debug=debug,
+            )
+        return await self._search_legacy(
+            query,
+            video_id=video_id,
+            top_k=top_k,
+            rerank=rerank,
+            strategy=strategy,
+            channels=channels,
+        )
+
+    async def _search_legacy(
+        self,
+        query: str,
+        *,
+        video_id: str | None = None,
+        top_k: int | None = None,
+        rerank: bool | None = None,
+        strategy: SearchStrategy = "fusion",
+        channels: Sequence[Channel] | None = None,
     ) -> list[SearchHit]:
         normalized = normalize_query(query)
         started = time.perf_counter()
@@ -293,7 +445,20 @@ class SearchEngine:
         visual_query = visual_matrix[0]
         caption_query = caption_matrix[0]
 
-        candidate_k = self._settings.search.candidate_k
+        cfg_search = self._settings.search
+        candidate_k = cfg_search.candidate_k
+        candidate_count = 0
+        candidate_limit = candidate_k
+        use_exact = False
+        if use_visual:
+            candidate_count = await self._vectors.count_segments(
+                video_id=video_id, index_version=version
+            )
+            use_exact = (
+                cfg_search.candidate_exact
+                and candidate_count <= cfg_search.candidate_exact_max_segments
+            )
+            candidate_limit = max(candidate_count, 1) if use_exact else cfg_search.candidate_deep_k
         visual_results: list[SearchHit] = []
         speech_results: list[SearchHit] = []
 
@@ -312,28 +477,40 @@ class SearchEngine:
                 self._vectors.search_segments(
                     visual=visual_query,
                     caption=caption_query,
-                    limit=candidate_k,
+                    limit=candidate_limit,
                     video_id=video_id,
                     index_version=version,
+                    exact=use_exact,
+                    visual_threshold=cfg_search.visual_min_score,
+                    caption_threshold=cfg_search.caption_min_score,
                 ),
                 self._vectors.search_segments_by(
                     using="visual",
                     vector=visual_query,
-                    limit=candidate_k,
+                    limit=candidate_limit,
                     video_id=video_id,
                     index_version=version,
+                    exact=use_exact,
+                    score_threshold=cfg_search.visual_min_score,
                 ),
                 self._vectors.search_segments_by(
                     using="caption",
                     vector=caption_query,
-                    limit=candidate_k,
+                    limit=candidate_limit,
                     video_id=video_id,
                     index_version=version,
+                    exact=use_exact,
+                    score_threshold=cfg_search.caption_min_score,
                 ),
             )
             if strategy == "per_frame":
                 base = await self._per_frame_candidates(
-                    visual_query, limit=candidate_k, video_id=video_id, index_version=version
+                    visual_query,
+                    limit=candidate_limit,
+                    video_id=video_id,
+                    index_version=version,
+                    exact=use_exact,
+                    score_threshold=cfg_search.visual_min_score,
                 )
                 visual_hits = base
                 caption_hits = []
@@ -353,6 +530,9 @@ class SearchEngine:
                     use_rerank=use_rerank,
                     strategy=strategy,
                     limit=limit,
+                    candidate_count=candidate_count,
+                    exact=use_exact,
+                    search_limit=candidate_limit,
                 )
 
         if not visual_results and not speech_results:
@@ -362,6 +542,9 @@ class SearchEngine:
                 candidates=0,
                 results=0,
                 channels=active_channels,
+                candidate_mode="exact" if use_exact else "ann",
+                segments_scanned=candidate_count,
+                candidate_limit=candidate_limit,
                 elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
             )
             observe_search(use_rerank, time.perf_counter() - started, 0)
@@ -384,6 +567,9 @@ class SearchEngine:
             candidates=len(visual_results) + len(speech_results),
             results=len(results),
             channels=active_channels,
+            candidate_mode="exact" if use_exact else "ann",
+            segments_scanned=candidate_count,
+            candidate_limit=candidate_limit,
             reranked=use_rerank and bool(visual_results),
             strategy=strategy,
             elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
@@ -400,6 +586,701 @@ class SearchEngine:
             resolved.add("speech")
         return resolved
 
+    async def _search_calibrated(
+        self,
+        query: str,
+        *,
+        video_id: str | None = None,
+        top_k: int | None = None,
+        rerank: bool | None = None,
+        strategy: SearchStrategy = "fusion",
+        channels: Sequence[Channel] | None = None,
+        debug: bool = False,
+    ) -> list[SearchHit]:
+        cfg = self._settings.search
+        normalized = normalize_query(query)
+        started = time.perf_counter()
+        use_rerank = cfg.rerank if rerank is None else rerank
+        limit = top_k if top_k is not None else cfg.rerank_k
+        if limit <= 0:
+            raise InvalidInputError("top_k must be positive")
+
+        version = self._index_version
+        speech_version: str | None = None
+        if video_id is not None:
+            row = await self._metadata.get_video(video_id)
+            if row is None:
+                raise NotFoundError(f"video {video_id} not found")
+            version = row.index_version or self._index_version
+            speech_version = row.speech_version
+        else:
+            speech_version = (
+                compute_speech_version(self._settings) if cfg.speech_enabled else None
+            )
+
+        channels_used = self._resolve_channels(channels)
+        explicit_channels = bool(channels)
+        use_visual = "visual" in channels_used
+        phrase = '"' in query or "\u201c" in query
+        intent = looks_speech_query(normalized)
+        use_speech = "speech" in channels_used and speech_version is not None
+        if use_speech and not explicit_channels and cfg.auto_speech_routing and not intent:
+            use_speech = False
+
+        visual_matrix, caption_matrix = await asyncio.gather(
+            self._image_embedder.embed_text([normalized]),
+            self._text_embedder.embed([normalized]),
+        )
+        visual_query = visual_matrix[0]
+        caption_query = caption_matrix[0]
+
+        candidate_count = 0
+        search_limit = cfg.candidate_k
+        use_exact = False
+        if use_visual:
+            candidate_count = await self._vectors.count_segments(
+                video_id=video_id, index_version=version
+            )
+            use_exact = (
+                cfg.candidate_exact and candidate_count <= cfg.candidate_exact_max_segments
+            )
+            search_limit = max(candidate_count, 1) if use_exact else cfg.candidate_deep_k
+
+        speech_started = time.perf_counter()
+        speech_results: list[SearchHit] = []
+        if use_speech:
+            speech_results = await self._search_speech(
+                normalized,
+                caption_query,
+                video_id=video_id,
+                speech_version=str(speech_version),
+                phrase=phrase,
+                limit=cfg.candidate_k,
+            )
+        speech_ms = (time.perf_counter() - speech_started) * 1000
+
+        retrieval_started = time.perf_counter()
+        candidates: list[_CalibratedCandidate] = []
+        if use_visual:
+            candidates = await self._collect_calibrated_candidates(
+                visual_query,
+                caption_query,
+                strategy=strategy,
+                video_id=video_id,
+                index_version=version,
+                search_limit=search_limit,
+                exact=use_exact,
+                candidate_count=candidate_count,
+            )
+        retrieval_ms = (time.perf_counter() - retrieval_started) * 1000
+
+        calibration_started = time.perf_counter()
+        candidates, pool_stats = self._calibrate_and_fuse_candidates(
+            normalized,
+            candidates,
+        )
+        calibration_ms = (time.perf_counter() - calibration_started) * 1000
+
+        rerank_started = time.perf_counter()
+        rerank_n = 0
+        full_pool = list(candidates)
+        if use_rerank and candidates:
+            rerank_n = min(
+                len(candidates),
+                cfg.rerank_count if cfg.rerank_count > 0 else max(cfg.rerank_k, limit),
+            )
+            selected = candidates[:rerank_n]
+            await self._rerank_candidates(normalized, selected)
+            for candidate in candidates[rerank_n:]:
+                candidate.rerank_judgment = RerankJudgment(status="not_reranked")
+        rerank_ms = (time.perf_counter() - rerank_started) * 1000
+
+        visual_results = self._finalize_calibrated_candidates(
+            candidates,
+            debug=debug,
+            use_rerank=use_rerank,
+        )
+        total_candidates = len(full_pool) + len(speech_results)
+        pool_stats["rerank_selected"] = float(rerank_n)
+        pool_stats["pool_before_rerank_truncation"] = float(len(full_pool))
+
+        if not visual_results and not speech_results:
+            elapsed = time.perf_counter() - started
+            logger.info(
+                "search_completed",
+                video_id=video_id,
+                pipeline="calibrated",
+                candidates=total_candidates,
+                results=0,
+                channels=[name for name, on in (("visual", use_visual), ("speech", use_speech)) if on],
+                candidate_mode="exact" if use_exact else "ann",
+                segments_scanned=candidate_count,
+                candidate_limit=search_limit,
+                **pool_stats,
+                reranked=use_rerank and bool(visual_results),
+                strategy=strategy,
+                retrieval_ms=round(retrieval_ms, 1),
+                calibration_ms=round(calibration_ms, 1),
+                rerank_ms=round(rerank_ms, 1),
+                speech_ms=round(speech_ms, 1),
+                elapsed_ms=round(elapsed * 1000, 1),
+            )
+            observe_search(use_rerank, elapsed, 0)
+            return []
+
+        combined = self._fuse_channels(visual_results, speech_results, intent=intent)
+        merged = merge_hits(
+            combined,
+            merge_gap_s=cfg.merge_gap_s,
+            max_clip_s=cfg.max_clip_s,
+        )
+        results = merged[:limit]
+        elapsed = time.perf_counter() - started
+        logger.info(
+            "search_completed",
+            video_id=video_id,
+            pipeline="calibrated",
+            candidates=total_candidates,
+            results=len(results),
+            channels=[name for name, on in (("visual", use_visual), ("speech", use_speech)) if on],
+            candidate_mode="exact" if use_exact else "ann",
+            segments_scanned=candidate_count,
+            candidate_limit=search_limit,
+            **pool_stats,
+            reranked=use_rerank,
+            strategy=strategy,
+            retrieval_ms=round(retrieval_ms, 1),
+            calibration_ms=round(calibration_ms, 1),
+            rerank_ms=round(rerank_ms, 1),
+            speech_ms=round(speech_ms, 1),
+            elapsed_ms=round(elapsed * 1000, 1),
+        )
+        observe_search(use_rerank, elapsed, len(results))
+        return results
+
+    async def _collect_calibrated_candidates(
+        self,
+        visual_query: NDArray[np.float32],
+        caption_query: NDArray[np.float32],
+        *,
+        strategy: SearchStrategy,
+        video_id: str | None,
+        index_version: str,
+        search_limit: int,
+        exact: bool,
+        candidate_count: int,
+    ) -> list[_CalibratedCandidate]:
+        visual_hits: list[SegmentHit] = []
+        caption_hits: list[SegmentHit] = []
+        if candidate_count == 0:
+            return []
+        if strategy == "per_frame":
+            visual_hits = await self._per_frame_candidates(
+                visual_query,
+                limit=search_limit,
+                video_id=video_id,
+                index_version=index_version,
+                exact=exact,
+                score_threshold=None,
+            )
+        elif strategy == "visual":
+            visual_hits = await self._vectors.search_segments_by(
+                using="visual",
+                vector=visual_query,
+                limit=search_limit,
+                video_id=video_id,
+                index_version=index_version,
+                exact=exact,
+                score_threshold=None,
+            )
+        elif strategy == "caption":
+            caption_hits = await self._vectors.search_segments_by(
+                using="caption",
+                vector=caption_query,
+                limit=search_limit,
+                video_id=video_id,
+                index_version=index_version,
+                exact=exact,
+                score_threshold=None,
+            )
+        else:
+            visual_hits, caption_hits = await asyncio.gather(
+                self._vectors.search_segments_by(
+                    using="visual",
+                    vector=visual_query,
+                    limit=search_limit,
+                    video_id=video_id,
+                    index_version=index_version,
+                    exact=exact,
+                    score_threshold=None,
+                ),
+                self._vectors.search_segments_by(
+                    using="caption",
+                    vector=caption_query,
+                    limit=search_limit,
+                    video_id=video_id,
+                    index_version=index_version,
+                    exact=exact,
+                    score_threshold=None,
+                ),
+            )
+
+        union: dict[str, _CalibratedCandidate] = {}
+        for rank, hit in enumerate(visual_hits, start=1):
+            candidate = union.get(hit.segment_id)
+            if candidate is None:
+                candidate = _CalibratedCandidate(hit=hit, visual_raw=None, caption_raw=None)
+                union[hit.segment_id] = candidate
+            candidate.hit = hit
+            candidate.visual_raw = hit.score
+            candidate.visual_rank = rank
+        for rank, hit in enumerate(caption_hits, start=1):
+            candidate = union.get(hit.segment_id)
+            if candidate is None:
+                candidate = _CalibratedCandidate(hit=hit, visual_raw=None, caption_raw=None)
+                union[hit.segment_id] = candidate
+            if candidate.hit.caption is None and hit.caption is not None:
+                candidate.hit = hit
+            candidate.caption_raw = hit.score
+            candidate.caption_rank = rank
+        return [candidate for candidate in union.values() if candidate.visual_raw is not None or candidate.caption_raw is not None]
+
+    def _calibrate_and_fuse_candidates(
+        self,
+        query: str,
+        candidates: list[_CalibratedCandidate],
+    ) -> tuple[list[_CalibratedCandidate], dict[str, float]]:
+        cfg = self._settings.search
+        visual_params = CalibrationParams(
+            baseline=cfg.visual_baseline,
+            alpha=cfg.visual_alpha,
+            relative_beta=cfg.relative_score_beta,
+            epsilon=cfg.calibration_epsilon,
+            z_min=cfg.calibration_z_min,
+            z_max=cfg.calibration_z_max,
+        )
+        caption_params = CalibrationParams(
+            baseline=cfg.caption_baseline,
+            alpha=cfg.caption_alpha,
+            relative_beta=cfg.relative_score_beta,
+            epsilon=cfg.calibration_epsilon,
+            z_min=cfg.calibration_z_min,
+            z_max=cfg.calibration_z_max,
+        )
+        visual_scores, visual_stats = calibrate_modality(
+            [candidate.visual_raw for candidate in candidates],
+            visual_params,
+        )
+        caption_scores, caption_stats = calibrate_modality(
+            [candidate.caption_raw for candidate in candidates],
+            caption_params,
+        )
+
+        if cfg.query_type_weighting:
+            query_type = classify_query(query)
+            if query_type == "object_action":
+                vw = cfg.object_action_visual_weight
+                cw = cfg.object_action_caption_weight
+            elif query_type == "emotion_event":
+                vw = cfg.emotion_event_visual_weight
+                cw = cfg.emotion_event_caption_weight
+            else:
+                vw = cfg.unknown_visual_weight
+                cw = cfg.unknown_caption_weight
+        else:
+            query_type = "unknown"
+            vw = cfg.visual_fusion_weight
+            cw = cfg.caption_fusion_weight
+
+        for candidate, visual, caption in zip(
+            candidates, visual_scores, caption_scores, strict=True
+        ):
+            candidate.visual_score = visual
+            candidate.caption_score = caption
+            fused = fuse_modalities(
+                visual,
+                caption,
+                visual_weight=vw,
+                caption_weight=cw,
+                agreement_weight=cfg.fusion_agreement_weight,
+                score_cap=cfg.fusion_score_cap,
+            )
+            candidate.retrieval_score = fused.score
+            candidate.contributing_modalities = fused.contributing_modalities
+            candidate.visual_rank = candidate.visual_rank or 0
+            candidate.caption_rank = candidate.caption_rank or 0
+
+        candidates.sort(
+            key=lambda candidate: (
+                -candidate.retrieval_score,
+                candidate.visual_rank or 9999,
+                candidate.caption_rank or 9999,
+                candidate.hit.start_s,
+            )
+        )
+        if cfg.max_candidate_pool > 0 and len(candidates) > cfg.max_candidate_pool:
+            candidates = candidates[: cfg.max_candidate_pool]
+
+        return candidates, {
+            "candidate_pool": float(len(candidates)),
+            "visual_median": float(visual_stats.median or 0.0),
+            "visual_mad": float(visual_stats.mad or 0.0),
+            "caption_median": float(caption_stats.median or 0.0),
+            "caption_mad": float(caption_stats.mad or 0.0),
+            "query_type_weighting": 1.0 if cfg.query_type_weighting else 0.0,
+        }
+
+    async def _rerank_candidates(
+        self,
+        query: str,
+        candidates: list[_CalibratedCandidate],
+    ) -> list[_CalibratedCandidate]:
+        cfg = self._settings.search
+        judgments: dict[str, RerankJudgment] = {}
+        try:
+            frames = await self._load_rerank_frames([candidate.hit for candidate in candidates])
+        except Exception as exc:
+            logger.warning("rerank_frame_load_failed", error=str(exc))
+            for candidate in candidates:
+                candidate.rerank_judgment = RerankJudgment(status="error", error=str(exc))
+            return candidates
+
+        segment_frames = [
+            (candidate, frame)
+            for candidate, frame in zip(candidates, frames, strict=True)
+            if frame is not None
+        ]
+        for candidate, frame in zip(candidates, frames, strict=True):
+            if frame is None:
+                candidate.rerank_judgment = RerankJudgment(
+                    status="missing_frames", error="segment frames unavailable"
+                )
+
+        if not segment_frames:
+            return candidates
+
+        selected_candidates = [candidate for candidate, _ in segment_frames]
+        selected_frames = [frame for _, frame in segment_frames]
+        try:
+            if cfg.rerank_structured and isinstance(self._reranker, StructuredReranker):
+                structured = await self._reranker.score_evidence(
+                    query,
+                    selected_frames,
+                    rewrites=(),
+                )
+                judgments = {
+                    candidate.hit.segment_id: judgment
+                    for candidate, judgment in zip(
+                        selected_candidates, structured, strict=True
+                    )
+                }
+            else:
+                scores = await self._reranker.score(query, selected_frames)
+                for candidate, score in zip(selected_candidates, scores, strict=True):
+                    probability = clamp01(score)
+                    judgments[candidate.hit.segment_id] = RerankJudgment(
+                        status="ok" if probability >= cfg.rerank_min_prob else "rejected",
+                        match=probability >= cfg.rerank_min_prob,
+                        reported_confidence=probability,
+                        probability=probability,
+                        probability_source="logprob" if 0.0 < probability < 1.0 else "reported",
+                        calibrated=False,
+                        reason="legacy rerank fallback",
+                    )
+        except Exception as exc:
+            logger.warning("structured_rerank_failed", error=str(exc))
+            for candidate in selected_candidates:
+                judgments[candidate.hit.segment_id] = RerankJudgment(status="error", error=str(exc))
+
+        for candidate in candidates:
+            candidate.rerank_judgment = judgments.get(candidate.hit.segment_id) or RerankJudgment(
+                status="not_reranked"
+            )
+        return candidates
+
+    def _finalize_calibrated_candidates(
+        self,
+        candidates: list[_CalibratedCandidate],
+        *,
+        debug: bool,
+        use_rerank: bool,
+    ) -> list[SearchHit]:
+        cfg = self._settings.search
+        results: list[SearchHit] = []
+        for final_rank, candidate in enumerate(candidates, start=1):
+            judgment = candidate.rerank_judgment
+            final_score: float | None = candidate.retrieval_score
+            rejection: str | None = None
+            p_rerank: float | None = None
+
+            if use_rerank:
+                if judgment is None or judgment.status == "not_reranked":
+                    if not cfg.include_unreranked_in_results:
+                        rejection = "not_reranked"
+                        continue
+                    final_score = candidate.retrieval_score
+                elif judgment.status == "rejected" or judgment.match is False:
+                    rejection = "rerank_rejected"
+                    final_score = None
+                elif judgment.status in {"error", "timeout", "malformed", "missing_frames"}:
+                    if cfg.rerank_error_policy == "drop":
+                        rejection = f"rerank_{judgment.status}"
+                        final_score = None
+                    else:
+                        p_rerank = judgment.probability
+                        final_score = candidate.retrieval_score
+                elif judgment.status == "ok":
+                    p_rerank = judgment.probability
+                    if cfg.rerank_confidence_mode == "logit":
+                        p_rerank = temperature_scaled_probability(
+                            p_rerank,
+                            temperature=cfg.rerank_temperature,
+                        )
+                    final_score = blend_final_scores(
+                        candidate.retrieval_score,
+                        p_rerank,
+                        retrieval_weight=cfg.retrieval_final_weight,
+                        rerank_weight=cfg.rerank_final_weight,
+                        use_logit=cfg.rerank_confidence_mode == "logit",
+                    )
+            else:
+                final_score = candidate.retrieval_score
+
+            if final_score is None:
+                logger.debug(
+                    "calibrated_candidate_rejected",
+                    segment_id=candidate.hit.segment_id,
+                    retrieval=candidate.retrieval_score,
+                    rerank_status=judgment.status if judgment else "not_reranked",
+                    reason=rejection,
+                )
+                continue
+            if final_score < cfg.final_min_score:
+                logger.debug(
+                    "calibrated_candidate_rejected",
+                    segment_id=candidate.hit.segment_id,
+                    retrieval=candidate.retrieval_score,
+                    rerank_status=judgment.status if judgment else "not_reranked",
+                    reason="final_min_score",
+                )
+                continue
+
+            hit = self._make_calibrated_hit(candidate, final_score, judgment, debug=debug)
+            results.append(hit)
+            if final_rank <= 30:
+                logger.debug(
+                    "calibrated_candidate",
+                    segment_id=candidate.hit.segment_id,
+                    visual_raw=candidate.visual_raw,
+                    caption_raw=candidate.caption_raw,
+                    retrieval=candidate.retrieval_score,
+                    rerank_status=judgment.status if judgment else "not_reranked",
+                    final=final_score,
+                )
+        results.sort(key=lambda hit: (-hit.score, hit.start_s))
+        return results
+
+    def _make_calibrated_hit(
+        self,
+        candidate: _CalibratedCandidate,
+        final_score: float,
+        judgment: RerankJudgment | None,
+        *,
+        debug: bool,
+    ) -> SearchHit:
+        cfg = self._settings.search
+        visual = candidate.visual_score or ModalityScore()
+        caption = candidate.caption_score or ModalityScore()
+        hit = candidate.hit
+        matched_by: list[MatchedBy] = []
+        if candidate.contributing_modalities == ("visual", "caption"):
+            matched_by.append("fusion")
+            matched_by.extend(("visual", "caption"))
+        elif "visual" in candidate.contributing_modalities:
+            matched_by.append("visual")
+        elif "caption" in candidate.contributing_modalities:
+            matched_by.append("caption")
+        if judgment and judgment.status == "ok":
+            matched_by.append("rerank")
+        if not matched_by:
+            matched_by.append("visual" if candidate.visual_raw is not None else "caption")
+
+        explain = {
+            "fusion": hit.score,
+            "retrieval_norm": candidate.retrieval_score,
+            "visual": candidate.visual_raw or 0.0,
+            "caption": candidate.caption_raw or 0.0,
+            "visual_norm": visual.calibrated or 0.0,
+            "caption_norm": caption.calibrated or 0.0,
+        }
+        if judgment and judgment.probability is not None:
+            explain["rerank"] = judgment.probability
+
+        diagnostics: dict[str, object] | None = None
+        if debug:
+            diagnostics = {
+                "pipeline": "calibrated",
+                "segment_id": hit.segment_id,
+                "video_id": hit.video_id,
+                "visual_cosine": candidate.visual_raw,
+                "caption_cosine": candidate.caption_raw,
+                "visual_available": candidate.visual_raw is not None,
+                "caption_available": candidate.caption_raw is not None,
+                "visual_median": visual.median,
+                "visual_mad": visual.mad,
+                "caption_median": caption.median,
+                "caption_mad": caption.mad,
+                "visual_z": visual.z,
+                "caption_z": caption.z,
+                "visual_calibrated_score": visual.calibrated,
+                "caption_calibrated_score": caption.calibrated,
+                "visual_rank": candidate.visual_rank,
+                "caption_rank": candidate.caption_rank,
+                "contributing_modalities": list(candidate.contributing_modalities),
+                "retrieval_fusion_score": candidate.retrieval_score,
+                "rerank_model": self._settings.vlm.model,
+                "rerank_status": judgment.status if judgment else "not_reranked",
+                "rerank_match": judgment.match if judgment else None,
+                "rerank_confidence": judgment.reported_confidence if judgment else None,
+                "rerank_reason": judgment.reason if judgment else None,
+                "rerank_evidence": [item.model_dump() for item in judgment.evidence]
+                if judgment
+                else [],
+                "rerank_calibrated": bool(judgment and judgment.calibrated),
+                "rerank_probability_source": judgment.probability_source if judgment else "none",
+                "final_score": final_score,
+                "rejection_reason": None if final_score >= cfg.final_min_score else "final_min_score",
+            }
+
+        breakdown = [
+            _step(
+                "1. Candidate retrieval",
+                "visual and caption raw score pools unioned without top-K truncation before calibration",
+                candidate.retrieval_score,
+                inputs={
+                    "visual_score": candidate.visual_raw or 0.0,
+                    "caption_score": candidate.caption_raw or 0.0,
+                },
+            ),
+            _step(
+                "2. Visual calibration",
+                (
+                    f"sigmoid({cfg.visual_alpha:.1f}*(raw-{cfg.visual_baseline:.3f}) + "
+                    f"{cfg.relative_score_beta:.2f}*z)"
+                ),
+                visual.calibrated or 0.0,
+                inputs={
+                    "raw": candidate.visual_raw or 0.0,
+                    "median": visual.median or 0.0,
+                    "mad": visual.mad or 0.0,
+                    "z": visual.z or 0.0,
+                },
+                status="pass" if visual.available else "fail",
+            ),
+            _step(
+                "3. Caption calibration",
+                (
+                    f"sigmoid({cfg.caption_alpha:.1f}*(raw-{cfg.caption_baseline:.3f}) + "
+                    f"{cfg.relative_score_beta:.2f}*z)"
+                ),
+                caption.calibrated or 0.0,
+                inputs={
+                    "raw": candidate.caption_raw or 0.0,
+                    "median": caption.median or 0.0,
+                    "mad": caption.mad or 0.0,
+                    "z": caption.z or 0.0,
+                },
+                status="pass" if caption.available else "fail",
+            ),
+            _step(
+                "4. Agreement fusion",
+                (
+                    f"min(max(a,b)+{cfg.fusion_agreement_weight:.2f}*min(a,b), "
+                    f"{cfg.fusion_score_cap:.2f})"
+                ),
+                candidate.retrieval_score,
+                inputs={
+                    "visual_contribution": visual.calibrated or 0.0,
+                    "caption_contribution": caption.calibrated or 0.0,
+                },
+            ),
+            _step(
+                "5. Rerank",
+                "structured VLM judgment" if judgment else "not reranked",
+                judgment.probability if judgment and judgment.probability is not None else 0.0,
+                inputs={
+                    "match": 1.0 if judgment and judgment.match else 0.0,
+                    "reported_confidence": judgment.reported_confidence or 0.0
+                    if judgment
+                    else 0.0,
+                },
+                status="pass" if judgment and judgment.status == "ok" else "fail",
+            ),
+            _step(
+                "6. Final score",
+                (
+                    f"blend(retrieval={cfg.retrieval_final_weight:.2f}, "
+                    f"rerank={cfg.rerank_final_weight:.2f})"
+                ),
+                final_score,
+                inputs={
+                    "retrieval": candidate.retrieval_score,
+                    "rerank": judgment.probability if judgment and judgment.probability else 0.0,
+                },
+            ),
+            _step(
+                "7. Final gate",
+                f"final >= {cfg.final_min_score:.3f}",
+                final_score,
+                inputs={"final": final_score, "final_min_score": cfg.final_min_score},
+                status="pass" if final_score >= cfg.final_min_score else "fail",
+            ),
+        ]
+        return SearchHit(
+            video_id=hit.video_id,
+            segment_id=hit.segment_id,
+            index=hit.index,
+            start_s=hit.start_s,
+            end_s=hit.end_s,
+            score=final_score,
+            caption=hit.caption,
+            matched_by=matched_by,
+            explain=explain,
+            breakdown=breakdown,
+            diagnostics=diagnostics,
+        )
+
+    async def _load_rerank_frames(self, hits: Sequence[SegmentHit]) -> list[SegmentFrames | None]:
+        cfg = self._settings.search
+        by_video: dict[str, list[SegmentHit]] = {}
+        for hit in hits:
+            by_video.setdefault(hit.video_id, []).append(hit)
+
+        async def load(video_id: str, group: Sequence[SegmentHit]) -> dict[int, SegmentFrames]:
+            row = await self._metadata.get_video(video_id)
+            if row is None:
+                return {}
+            path = self._resolve_path(row.path)
+            specs = [(hit.index, hit.start_s, hit.end_s) for hit in group]
+            sampled = await asyncio.to_thread(
+                sample_rerank_segment_frames,
+                path,
+                specs,
+                video_id=video_id,
+                target_frames=cfg.rerank_frames,
+                candidate_multiplier=cfg.rerank_frame_multiplier,
+                max_image_side=self._settings.vlm.max_image_side,
+                min_visual_diff=cfg.rerank_frame_min_diff,
+            )
+            return {segment.index: segment for segment in sampled}
+
+        groups = await asyncio.gather(*(load(video_id, group) for video_id, group in by_video.items()))
+        loaded: dict[tuple[str, int], SegmentFrames] = {}
+        for (video_id, _), frames in zip(by_video.items(), groups, strict=True):
+            for index, segment in frames.items():
+                loaded[(video_id, index)] = segment
+        return [loaded.get((hit.video_id, hit.index)) for hit in hits]
+
     async def _build_visual_hits(
         self,
         normalized: str,
@@ -410,6 +1291,9 @@ class SearchEngine:
         use_rerank: bool,
         strategy: SearchStrategy,
         limit: int,
+        candidate_count: int,
+        exact: bool,
+        search_limit: int,
     ) -> list[SearchHit]:
         visual_scores = {hit.segment_id: hit.score for hit in visual_hits}
         caption_scores = {hit.segment_id: hit.score for hit in caption_hits}
@@ -525,6 +1409,111 @@ class SearchEngine:
                 matched_by.append("rerank")
             if final < cfg.min_score:
                 continue
+            if strategy == "fusion":
+                retrieval_formula = "max(visual_norm, caption_norm)"
+            elif strategy == "caption":
+                retrieval_formula = "caption_norm"
+            else:
+                retrieval_formula = "visual_norm"
+            breakdown: list[ScoreStep] = [
+                _step(
+                    "1. Candidate retrieval",
+                    (
+                        f"exact scan of {candidate_count} segments above per-modality gates "
+                        "(no top-K cutoff); ordering only, not used in final"
+                        if exact
+                        else (
+                            f"Qdrant ANN deep top {search_limit}; ordering only, not used in final"
+                        )
+                    ),
+                    hit.score,
+                    inputs={
+                        "segments_scanned": float(candidate_count),
+                        "exact": 1.0 if exact else 0.0,
+                        "search_limit": float(search_limit),
+                        "visual_min_score": cfg.visual_min_score,
+                        "caption_min_score": cfg.caption_min_score,
+                    },
+                ),
+                _step(
+                    "2. Visual cosine (SigLIP)",
+                    "raw cosine between query and segment visual vector",
+                    visual_cos,
+                    inputs={"visual_min_score": cfg.visual_min_score},
+                    status="pass" if visual_ok else "fail",
+                ),
+                _step(
+                    "3. Caption cosine (BGE-M3)",
+                    "raw cosine between query and segment caption vector",
+                    caption_cos,
+                    inputs={"caption_min_score": cfg.caption_min_score},
+                    status="pass" if caption_ok else "fail",
+                ),
+                _step(
+                    "4. Visual normalized",
+                    f"clamp(visual_cos / {cfg.visual_full_score:.3f}, 0, 1)",
+                    visual_norm,
+                    inputs={
+                        "visual_cos": visual_cos,
+                        "visual_full_score": cfg.visual_full_score,
+                    },
+                ),
+                _step(
+                    "5. Caption normalized",
+                    f"clamp(caption_cos / {cfg.caption_full_score:.3f}, 0, 1)",
+                    caption_norm,
+                    inputs={
+                        "caption_cos": caption_cos,
+                        "caption_full_score": cfg.caption_full_score,
+                    },
+                ),
+                _step(
+                    "6. Retrieval score",
+                    retrieval_formula,
+                    retrieval,
+                    inputs={"visual_norm": visual_norm, "caption_norm": caption_norm},
+                ),
+            ]
+            if rerank_prob is not None:
+                breakdown.append(
+                    _step(
+                        "7. Rerank probability",
+                        "clamp(VLM P(yes), 0, 1)",
+                        rerank_prob,
+                        inputs={"rerank_min_prob": cfg.rerank_min_prob},
+                        status="pass" if rerank_prob >= cfg.rerank_min_prob else "fail",
+                    )
+                )
+                breakdown.append(
+                    _step(
+                        "8. Final blend",
+                        f"(1 - {weight:.2f}) * retrieval + {weight:.2f} * rerank_prob",
+                        final,
+                        inputs={
+                            "retrieval": retrieval,
+                            "rerank_prob": rerank_prob,
+                            "rerank_weight": weight,
+                        },
+                    )
+                )
+            else:
+                breakdown.append(
+                    _step(
+                        "7. Rerank",
+                        "skipped (rerank disabled); final = retrieval",
+                        final,
+                        inputs={"retrieval": retrieval, "rerank_weight": weight},
+                    )
+                )
+            breakdown.append(
+                _step(
+                    "9. Minimum-score gate" if rerank_prob is not None else "8. Minimum-score gate",
+                    f"final >= min_score ({cfg.min_score:.3f})",
+                    final,
+                    inputs={"final": final, "min_score": cfg.min_score},
+                    status="pass" if final >= cfg.min_score else "fail",
+                )
+            )
             hits.append(
                 SearchHit(
                     video_id=hit.video_id,
@@ -536,6 +1525,7 @@ class SearchEngine:
                     caption=hit.caption,
                     matched_by=matched_by,
                     explain=explain,
+                    breakdown=breakdown,
                 )
             )
         logger.debug(
@@ -585,7 +1575,21 @@ class SearchEngine:
                 "channel_rrf": score / top,
                 "fused_rank": float(rank),
             }
-            fused.append(hit.model_copy(update={"explain": explain}))
+            breakdown = [
+                *hit.breakdown,
+                _step(
+                    "Channel fusion (RRF)",
+                    f"sum(weight_c / ({_RRF_K} + rank_c)); ordering only, not confidence",
+                    score / top,
+                    inputs={
+                        "fused_rank": float(rank),
+                        "rrf_raw": score,
+                        "speech_weight": speech_weight,
+                        "intent_multiplier": 1.6 if intent else 1.0,
+                    },
+                ),
+            ]
+            fused.append(hit.model_copy(update={"explain": explain, "breakdown": breakdown}))
         return fused
 
     async def _search_speech(
@@ -740,6 +1744,73 @@ class SearchEngine:
             final_score = min(1.0, max(semantic_conf, lexical_conf_value) + alias_bonus)
             if final_score < floor:
                 continue
+            expanded = float(len(variants) - 1)
+            breakdown = [
+                _step(
+                    "1. Query variants",
+                    "query + curated aliases + optional translation; searches run per variant",
+                    float(len(variants)),
+                    inputs={"expanded": expanded},
+                ),
+                _step(
+                    "2. Speech semantic",
+                    "clamp(BGE-M3 speech cosine, 0, 1)",
+                    semantic_conf,
+                    inputs={
+                        "raw_cosine": float(sem.score) if sem is not None else 0.0,
+                    },
+                ),
+                _step(
+                    "3. Speech lexical",
+                    "max_variant(rapidfuzz.token_sort_ratio(tokens, text) / 100)",
+                    lexical_conf_value,
+                    inputs={"bm25": float(lex.score) if lex is not None else 0.0},
+                ),
+                _step(
+                    "4. Alias bonus",
+                    (
+                        f"{_SPEECH_ALIAS_LEXICAL_BONUS:.2f} * lexical "
+                        "when query was expanded, else 0"
+                    ),
+                    alias_bonus,
+                    inputs={
+                        "lexical": lexical_conf_value,
+                        "expanded": expanded,
+                    },
+                ),
+                _step(
+                    "5. Base confidence",
+                    "max(semantic, lexical)",
+                    max(semantic_conf, lexical_conf_value),
+                    inputs={
+                        "semantic": semantic_conf,
+                        "lexical": lexical_conf_value,
+                    },
+                ),
+                _step(
+                    "6. Final score",
+                    "clamp(max(semantic, lexical) + alias_bonus, 0, 1)",
+                    final_score,
+                    inputs={
+                        "semantic": semantic_conf,
+                        "lexical": lexical_conf_value,
+                        "alias_bonus": alias_bonus,
+                    },
+                ),
+                _step(
+                    "7. Speech floor gate",
+                    f"final >= speech_min_score ({floor:.3f})",
+                    final_score,
+                    inputs={"final": final_score, "speech_min_score": floor},
+                    status="pass" if final_score >= floor else "fail",
+                ),
+                _step(
+                    "8. Semantic/lexical RRF",
+                    f"sum(1.0 / ({_RRF_K} + rank)); ordering only, not confidence",
+                    rrf.get(chunk_id, 0.0),
+                    inputs={"rrf_raw": rrf.get(chunk_id, 0.0)},
+                ),
+            ]
             results.append(
                 SearchHit(
                     video_id=hit_video,
@@ -757,6 +1828,7 @@ class SearchEngine:
                         "speech_bm25": float(lex.score) if lex is not None else 0.0,
                         "speech_expanded": float(len(variants) - 1),
                     },
+                    breakdown=breakdown,
                     transcript=text,
                     matched_words=matched_words,
                 )
@@ -770,13 +1842,23 @@ class SearchEngine:
         limit: int,
         video_id: str | None,
         index_version: str,
+        exact: bool = False,
+        score_threshold: float | None = None,
     ) -> list[SegmentHit]:
-        frames_limit = limit * max(1, self._settings.segmentation.frames_per_segment)
+        if exact:
+            frames_limit = max(
+                await self._vectors.count_frames(video_id=video_id, index_version=index_version),
+                1,
+            )
+        else:
+            frames_limit = limit * max(1, self._settings.segmentation.frames_per_segment)
         frame_hits = await self._vectors.search_frames(
             visual=visual_query,
             limit=frames_limit,
             video_id=video_id,
             index_version=index_version,
+            exact=exact,
+            score_threshold=score_threshold,
         )
         if not frame_hits:
             return []

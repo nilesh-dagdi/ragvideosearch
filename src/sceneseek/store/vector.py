@@ -326,8 +326,12 @@ class QdrantVectorStore:
         limit: int,
         video_id: str | None = None,
         index_version: str | None = None,
+        exact: bool = False,
+        visual_threshold: float | None = None,
+        caption_threshold: float | None = None,
     ) -> list[SegmentHit]:
         query_filter = _filter(video_id, index_version)
+        params = models.SearchParams(exact=True) if exact else None
         response = await self._client.query_points(
             collection_name=self._segments,
             prefetch=[
@@ -336,12 +340,16 @@ class QdrantVectorStore:
                     using="visual",
                     limit=limit,
                     filter=query_filter,
+                    params=params,
+                    score_threshold=visual_threshold,
                 ),
                 models.Prefetch(
                     query=caption.astype(np.float32).tolist(),
                     using="caption",
                     limit=limit,
                     filter=query_filter,
+                    params=params,
+                    score_threshold=caption_threshold,
                 ),
             ],
             query=models.FusionQuery(fusion=models.Fusion.RRF),
@@ -358,6 +366,8 @@ class QdrantVectorStore:
         limit: int,
         video_id: str | None = None,
         index_version: str | None = None,
+        exact: bool = False,
+        score_threshold: float | None = None,
     ) -> list[FrameHit]:
         response = await self._client.query_points(
             collection_name=self._frames,
@@ -365,6 +375,8 @@ class QdrantVectorStore:
             using="visual",
             limit=limit,
             query_filter=_filter(video_id, index_version),
+            search_params=models.SearchParams(exact=True) if exact else None,
+            score_threshold=score_threshold,
             with_payload=True,
         )
         return [self._to_frame_hit(point) for point in response.points]
@@ -377,6 +389,8 @@ class QdrantVectorStore:
         limit: int,
         video_id: str | None = None,
         index_version: str | None = None,
+        exact: bool = False,
+        score_threshold: float | None = None,
     ) -> list[SegmentHit]:
         """Single-modality search, used for per-modality explain/matched_by."""
         response = await self._client.query_points(
@@ -385,6 +399,8 @@ class QdrantVectorStore:
             using=using,
             limit=limit,
             query_filter=_filter(video_id, index_version),
+            search_params=models.SearchParams(exact=True) if exact else None,
+            score_threshold=score_threshold,
             with_payload=True,
         )
         return [self._to_segment_hit(point) for point in response.points]

@@ -117,6 +117,42 @@ async def test_rrf_fusion_returns_both_modalities(store: QdrantVectorStore) -> N
 
 
 @pytest.mark.asyncio
+async def test_exact_threshold_recall_keeps_low_ranked_candidate(store: QdrantVectorStore) -> None:
+    points = [_point("v1", index, [1, 0, 0, 0], [1, 0, 0], f"top-{index}") for index in range(30)]
+    points.append(_point("v1", 30, [0.5, 0.866, 0, 0], [0, 1, 0], "rank-31"))
+    await store.upsert_segments(points)
+
+    capped = await store.search_segments(
+        visual=_array([1, 0, 0, 0]),
+        caption=_array([1, 0, 0]),
+        limit=30,
+        exact=True,
+        visual_threshold=0.10,
+        caption_threshold=0.50,
+    )
+    assert "v1-30" not in {hit.segment_id for hit in capped}
+
+    exhaustive = await store.search_segments(
+        visual=_array([1, 0, 0, 0]),
+        caption=_array([1, 0, 0]),
+        limit=31,
+        exact=True,
+        visual_threshold=0.10,
+        caption_threshold=0.50,
+    )
+    assert "v1-30" in {hit.segment_id for hit in exhaustive}
+
+    visual_only = await store.search_segments_by(
+        using="visual",
+        vector=_array([1, 0, 0, 0]),
+        limit=31,
+        exact=True,
+        score_threshold=0.10,
+    )
+    assert "v1-30" in {hit.segment_id for hit in visual_only}
+
+
+@pytest.mark.asyncio
 async def test_frames_upsert_search_and_delete(store: QdrantVectorStore) -> None:
     await store.upsert_frames(
         [
@@ -129,6 +165,15 @@ async def test_frames_upsert_search_and_delete(store: QdrantVectorStore) -> None
     hits = await store.search_frames(visual=_array([1, 0, 0, 0]), limit=2)
     assert hits
     assert hits[0].frame_ts == 0.5
+
+    exact_hits = await store.search_frames(
+        visual=_array([1, 0, 0, 0]),
+        limit=2,
+        exact=True,
+        score_threshold=0.5,
+    )
+    assert exact_hits
+    assert exact_hits[0].frame_ts == 0.5
 
     await store.delete_video("v1")
     assert await store.count_frames(video_id="v1") == 0

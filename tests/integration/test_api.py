@@ -39,6 +39,12 @@ class FakeVectors:
     async def search_frames(self, **_: Any) -> list[Any]:
         return []
 
+    async def count_segments(self, **_: Any) -> int:
+        return len(self.hits)
+
+    async def count_frames(self, **_: Any) -> int:
+        return 0
+
     async def search_speech(self, **_: Any) -> list[Any]:
         self.speech_calls += 1
         return []
