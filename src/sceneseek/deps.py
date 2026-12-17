@@ -79,4 +79,7 @@ def build_search_engine(context: AppContext, index_version: str) -> SearchEngine
         reranker=context.models.reranker,
         index_version=index_version,
         speech_translator=getattr(context.models, "speech_translator", None),
+        speech_query_understanding=context.models.speech_query_understanding,
+        speech_judge_a=context.models.speech_judge_a,
+        speech_judge_b=context.models.speech_judge_b,
     )

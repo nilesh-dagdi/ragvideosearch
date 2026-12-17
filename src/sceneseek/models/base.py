@@ -7,7 +7,8 @@ modules (HTTP adapters for the remote model server / Ollama) and in `fakes`.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from dataclasses import dataclass
+from typing import Literal, Protocol, runtime_checkable
 
 import numpy as np
 from numpy.typing import NDArray
@@ -15,6 +16,14 @@ from numpy.typing import NDArray
 from sceneseek.domain.models import Caption, RerankJudgment, SegmentFrames, Transcript
 
 FloatMatrix = NDArray[np.float32]
+SpeechQueryType = Literal["quote", "phrase_intent", "topic", "unknown"]
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechQueryUnderstanding:
+    query_type: SpeechQueryType
+    variants: tuple[str, ...]
+    keywords: tuple[str, ...] = ()
 
 
 @runtime_checkable
@@ -99,3 +108,13 @@ class Transcriber(Protocol):
     async def transcribe(self, wav: bytes, *, prefer_lang: str | None = None) -> Transcript:
         """Transcribe a 16 kHz mono PCM WAV; word timestamps + language."""
         ...
+
+
+@runtime_checkable
+class SpeechQueryExpander(Protocol):
+    async def expand(self, query: str) -> SpeechQueryUnderstanding | None: ...
+
+
+@runtime_checkable
+class SpeechJudge(Protocol):
+    async def score(self, query: str, text: str) -> float | None: ...

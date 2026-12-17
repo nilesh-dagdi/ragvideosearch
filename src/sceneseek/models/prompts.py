@@ -11,6 +11,8 @@ CAPTION_PROMPT = "caption_v1"
 RERANK_PROMPT = "rerank_v1"
 RERANK_STRUCTURED_PROMPT = "rerank_structured_v1"
 TRANSLATE_PROMPT = "translate_v1"
+SPEECH_QUERY_PROMPT = "speech_query_v1"
+SPEECH_JUDGE_PROMPT = "speech_judge_v1"
 
 
 def prompts_dir() -> Path:

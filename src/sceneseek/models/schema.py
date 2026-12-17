@@ -77,3 +77,34 @@ def rerank_schema() -> dict[str, Any]:
         "required": ["match", "confidence", "reason", "evidence"],
         "additionalProperties": False,
     }
+
+
+def speech_query_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": ["quote", "phrase_intent", "topic"]},
+            "en": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 200},
+                "maxItems": 4,
+            },
+            "hi_devanagari": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 200},
+                "maxItems": 4,
+            },
+            "hinglish_roman": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 200},
+                "maxItems": 4,
+            },
+            "keywords": {
+                "type": "array",
+                "items": {"type": "string", "maxLength": 80},
+                "maxItems": 12,
+            },
+        },
+        "required": ["type", "en", "hi_devanagari", "hinglish_roman", "keywords"],
+        "additionalProperties": False,
+    }

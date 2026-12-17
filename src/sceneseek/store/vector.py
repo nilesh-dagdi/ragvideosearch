@@ -303,6 +303,26 @@ class QdrantVectorStore:
             )
         return hits
 
+    async def get_speech_vectors(
+        self, chunk_ids: Sequence[str]
+    ) -> dict[str, NDArray[np.float32]]:
+        if not chunk_ids or not await self._client.collection_exists(self._speech):
+            return {}
+        points = await self._client.retrieve(
+            collection_name=self._speech,
+            ids=list(chunk_ids),
+            with_vectors=True,
+            with_payload=False,
+        )
+        vectors: dict[str, NDArray[np.float32]] = {}
+        for point in points:
+            raw_vector: Any = point.vector
+            if isinstance(raw_vector, dict):
+                raw_vector = raw_vector.get("text")
+            if isinstance(raw_vector, list):
+                vectors[str(point.id)] = np.asarray(raw_vector, dtype=np.float32)
+        return vectors
+
     async def count_speech(
         self,
         *,

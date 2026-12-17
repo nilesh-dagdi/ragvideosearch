@@ -449,6 +449,20 @@ class MetadataStore:
                 stmt = stmt.where(cast(Any, SpeechChunkRow.index_version) == index_version)
             return list(session.exec(stmt.order_by("idx")).all())
 
+    async def list_all_speech_chunks(
+        self, *, index_version: str | None = None
+    ) -> list[SpeechChunkRow]:
+        return await self._run(self._list_all_speech_chunks, index_version)
+
+    def _list_all_speech_chunks(self, index_version: str | None) -> list[SpeechChunkRow]:
+        with self._session() as session:
+            stmt = select(SpeechChunkRow)
+            if index_version is not None:
+                stmt = stmt.where(
+                    cast(Any, SpeechChunkRow.index_version) == index_version
+                )
+            return list(session.exec(stmt).all())
+
     async def search_speech(
         self,
         query: str,
@@ -522,4 +536,4 @@ def _fts_expression(query: str, *, phrase: bool) -> str:
         return ""
     if phrase:
         return '"' + " ".join(tokens) + '"'
-    return " ".join(tokens)
+    return " ".join(f'"{token}"' for token in tokens)

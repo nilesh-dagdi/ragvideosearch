@@ -170,7 +170,7 @@ class SearchHit(BaseModel):
     score: float
     caption: Caption | None = None
     matched_by: list[MatchedBy] = Field(default_factory=list)
-    explain: dict[str, float] = Field(default_factory=dict)
+    explain: dict[str, Any] = Field(default_factory=dict)
     breakdown: list[ScoreStep] = Field(default_factory=list)
     transcript: str | None = None
     matched_words: list[str] = Field(default_factory=list)

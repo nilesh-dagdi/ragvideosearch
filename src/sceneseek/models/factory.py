@@ -12,11 +12,18 @@ from sceneseek.models.prompts import (
     CAPTION_PROMPT,
     RERANK_PROMPT,
     RERANK_STRUCTURED_PROMPT,
+    SPEECH_JUDGE_PROMPT,
+    SPEECH_QUERY_PROMPT,
     TRANSLATE_PROMPT,
     load_prompt,
     prompt_version,
 )
 from sceneseek.models.siglip import RemoteSiglipEmbedder
+from sceneseek.models.speech_v2 import (
+    HttpSpeechRerankJudge,
+    OllamaSpeechJudge,
+    OllamaSpeechQueryUnderstanding,
+)
 from sceneseek.models.transcribe import RemoteTranscriber
 from sceneseek.models.translate import OllamaSpeechTranslator
 
@@ -35,12 +42,18 @@ class ModelBundle:
     rerank_structured_prompt_version: str
     asr_client: RemoteHttpClient | None = None
     transcriber: RemoteTranscriber | None = None
+    speech_query_understanding: OllamaSpeechQueryUnderstanding | None = None
+    speech_judge_a: HttpSpeechRerankJudge | None = None
+    speech_judge_b: OllamaSpeechJudge | None = None
+    speech_judge_a_client: RemoteHttpClient | None = None
 
     async def aclose(self) -> None:
         await self.embed_client.aclose()
         await self.vlm_client.aclose()
         if self.asr_client is not None:
             await self.asr_client.aclose()
+        if self.speech_judge_a_client is not None:
+            await self.speech_judge_a_client.aclose()
 
 
 def build_models(settings: Settings) -> ModelBundle:
@@ -73,6 +86,44 @@ def build_models(settings: Settings) -> ModelBundle:
         prompt=load_prompt(TRANSLATE_PROMPT),
         keep_alive=settings.vlm.keep_alive,
     )
+    speech_query_understanding: OllamaSpeechQueryUnderstanding | None = None
+    speech_judge_a: HttpSpeechRerankJudge | None = None
+    speech_judge_b: OllamaSpeechJudge | None = None
+    speech_judge_a_client: RemoteHttpClient | None = None
+    if (
+        settings.search.speech_fusion_mode == "v2"
+        and settings.search.speech_expansion_mode == "llm"
+    ):
+        speech_query_understanding = OllamaSpeechQueryUnderstanding(
+            vlm_client,
+            model=settings.vlm.model,
+            prompt=load_prompt(SPEECH_QUERY_PROMPT),
+            prompt_version=prompt_version(SPEECH_QUERY_PROMPT),
+            keep_alive=settings.vlm.keep_alive,
+            num_ctx=settings.vlm.num_ctx,
+            cache_dir=settings.cache_dir,
+            static_hints=settings.search.speech_query_aliases,
+        )
+    if settings.search.speech_fusion_mode == "v2" and settings.search.rerank:
+        speech_judge_b = OllamaSpeechJudge(
+            vlm_client,
+            model=settings.vlm.model,
+            prompt=load_prompt(SPEECH_JUDGE_PROMPT),
+            prompt_version=prompt_version(SPEECH_JUDGE_PROMPT),
+            keep_alive=settings.vlm.keep_alive,
+            num_ctx=settings.vlm.num_ctx,
+            cache_dir=settings.cache_dir,
+        )
+        if settings.search.speech_judge_a_url:
+            speech_judge_a_client = RemoteHttpClient(
+                settings.search.speech_judge_a_url,
+                timeout_s=settings.vlm.timeout_s,
+            )
+            speech_judge_a = HttpSpeechRerankJudge(
+                speech_judge_a_client,
+                model=settings.search.speech_judge_a_model,
+                cache_dir=settings.cache_dir,
+            )
     asr_client: RemoteHttpClient | None = None
     transcriber: RemoteTranscriber | None = None
     if settings.asr.enabled:
@@ -99,4 +150,8 @@ def build_models(settings: Settings) -> ModelBundle:
         rerank_structured_prompt_version=prompt_version(RERANK_STRUCTURED_PROMPT),
         asr_client=asr_client,
         transcriber=transcriber,
+        speech_query_understanding=speech_query_understanding,
+        speech_judge_a=speech_judge_a,
+        speech_judge_b=speech_judge_b,
+        speech_judge_a_client=speech_judge_a_client,
     )

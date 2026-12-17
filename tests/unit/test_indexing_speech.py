@@ -18,7 +18,7 @@ from sceneseek.models.fakes import (
 from sceneseek.pipeline import indexing as indexing_mod
 from sceneseek.pipeline.indexing import Indexer
 from sceneseek.store.files import FileStore
-from sceneseek.store.metadata import MetadataStore, VideoRow
+from sceneseek.store.metadata import MetadataStore, VideoRow, _fts_expression
 
 
 class FakeSpeechVectors:
@@ -83,6 +83,12 @@ def _fake_audio(monkeypatch: pytest.MonkeyPatch) -> None:
         )[2],
     )
     monkeypatch.setattr(indexing_mod, "read_wav_bytes", lambda path: b"RIFFwav-bytes")
+
+
+def test_fts_expression_quotes_apostrophe_tokens() -> None:
+    assert _fts_expression("today's", phrase=False) == '"today\'s"'
+    assert _fts_expression("today's news", phrase=False) == '"today\'s" "news"'
+    assert _fts_expression("today's news", phrase=True) == '"today\'s news"'
 
 
 @pytest.mark.asyncio

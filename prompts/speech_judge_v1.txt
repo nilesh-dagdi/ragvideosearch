@@ -1,0 +1,8 @@
+You are judging a search result from a spoken transcript.
+
+Transcript excerpt:
+{transcript}
+
+Question: Does this speech contain or express: {query}?
+
+Answer with exactly one token: yes or no.

@@ -20,11 +20,18 @@ from sceneseek.store.vector import QdrantVectorStore, SpeechPoint
 _VERSION = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
 
 
-async def _make_engine(tmp_path: Path):
+async def _make_engine(
+    tmp_path: Path,
+    *,
+    search_overrides: dict[str, object] | None = None,
+):
+    search_config: dict[str, object] = {"rerank": False, "speech_min_score": 0.0}
+    if search_overrides:
+        search_config.update(search_overrides)
     settings: Settings = load_settings(
         paths={"data_dir": str(tmp_path)},
         asr={"enabled": True},
-        search={"rerank": False, "speech_min_score": 0.0},
+        search=search_config,
     )
     settings.ensure_dirs()
     base = get_settings()
@@ -122,6 +129,47 @@ async def test_speech_only_when_no_visual(tmp_path: Path) -> None:
     try:
         hits = await engine.search("some phrase about रंजीत", channels=["speech"])
         assert all("speech" in hit.matched_by for hit in hits)
+    finally:
+        await vectors.delete_collections()
+        await vectors.aclose()
+        metadata.close()
+
+
+@pytest.mark.asyncio
+async def test_speech_v2_returns_calibrated_explain_and_breakdown(tmp_path: Path) -> None:
+    _settings, metadata, vectors, engine = await _make_engine(
+        tmp_path,
+        search_overrides={
+            "speech_fusion_mode": "v2",
+            "speech_tau": 0.0,
+            "speech_rerank_k": 10,
+        },
+    )
+    try:
+        hits = await engine.search("रंजीत", channels=["speech"])
+        assert hits
+        top = hits[0]
+        assert top.matched_by == ["speech"]
+        for key in (
+            "query_type",
+            "variants",
+            "sem",
+            "lex",
+            "z_s",
+            "z_l",
+            "p_s",
+            "p_l",
+            "R",
+            "F",
+            "matched_window",
+            "boundaries_source",
+            "asr_flags",
+        ):
+            assert key in top.explain
+        assert top.explain["speech_alias_bonus"] == 0.0
+        assert top.explain["matched_window"]
+        assert any(step.step.startswith("7. Final score") for step in top.breakdown)
+        assert top.start_s <= 3.5 <= top.end_s
     finally:
         await vectors.delete_collections()
         await vectors.aclose()

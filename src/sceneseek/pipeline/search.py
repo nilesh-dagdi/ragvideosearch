@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import structlog
@@ -30,6 +30,8 @@ from sceneseek.metrics import observe_search
 from sceneseek.models.base import (
     ImageEmbedder,
     Reranker,
+    SpeechJudge,
+    SpeechQueryExpander,
     SpeechTranslator,
     StructuredReranker,
     TextEmbedder,
@@ -47,7 +49,28 @@ from sceneseek.pipeline.indexing import compute_speech_version
 from sceneseek.pipeline.query_intent import classify_query
 from sceneseek.pipeline.speech import refine_span, tokenize
 from sceneseek.pipeline.speech_aliases import speech_query_expansions
-from sceneseek.store.metadata import MetadataStore, SegmentRow, SpeechSearchHit
+from sceneseek.pipeline.speech_v2 import (
+    CanonicalWord,
+    LexicalWindowResult,
+    boundary_from_window,
+    calibrate_judges,
+    calibrate_signal,
+    canonical_tokens,
+    canonical_words,
+    final_rerank_score,
+    fuse_with_weights,
+    idf_from_texts,
+    lexical_window_score,
+    merge_query_understanding,
+    rrf_ranking,
+    should_merge_topic,
+)
+from sceneseek.store.metadata import (
+    MetadataStore,
+    SegmentRow,
+    SpeechChunkRow,
+    SpeechSearchHit,
+)
 from sceneseek.store.vector import FrameHit, QdrantVectorStore, SegmentHit, SpeechHit
 
 SearchStrategy = Literal["fusion", "visual", "caption", "per_frame"]
@@ -68,6 +91,38 @@ class _CalibratedCandidate:
     rerank_judgment: RerankJudgment | None = None
     final_score: float | None = None
     rejection_reason: str | None = None
+
+
+@dataclass(slots=True)
+class _SpeechV2Candidate:
+    chunk_id: str
+    video_id: str
+    index: int
+    start_s: float
+    end_s: float
+    text: str
+    lang: str
+    dense_score: float | None = None
+    bm25_score: float = 0.0
+    dense_rank: int | None = None
+    bm25_rank: int | None = None
+    sem: float = 0.0
+    lex: float = 0.0
+    z_s: float = 0.0
+    z_l: float = 0.0
+    p_s: float = 0.0
+    p_l: float = 0.0
+    fusion_score: float = 0.0
+    judge_a_raw: float | None = None
+    judge_b_raw: float | None = None
+    judge_a_p: float | None = None
+    judge_b_p: float | None = None
+    l_rr: float | None = None
+    final_score: float = 0.0
+    rrf: float = 0.0
+    matched: tuple[CanonicalWord, ...] = ()
+    lexical: LexicalWindowResult | None = None
+    words: tuple[CanonicalWord, ...] = ()
 
 
 logger = structlog.get_logger(__name__)
@@ -339,6 +394,9 @@ class SearchEngine:
         reranker: Reranker,
         index_version: str,
         speech_translator: SpeechTranslator | None = None,
+        speech_query_understanding: SpeechQueryExpander | None = None,
+        speech_judge_a: SpeechJudge | None = None,
+        speech_judge_b: SpeechJudge | None = None,
     ) -> None:
         self._settings = settings
         self._metadata = metadata
@@ -348,6 +406,9 @@ class SearchEngine:
         self._reranker = reranker
         self._index_version = index_version
         self._speech_translator = speech_translator
+        self._speech_query_understanding = speech_query_understanding
+        self._speech_judge_a = speech_judge_a
+        self._speech_judge_b = speech_judge_b
 
     def _resolve_path(self, stored: str) -> Path:
         path = Path(stored.replace("\\", "/"))
@@ -470,6 +531,7 @@ class SearchEngine:
                 speech_version=str(speech_version),
                 phrase=phrase,
                 limit=candidate_k,
+                use_rerank=use_rerank,
             )
 
         if use_visual:
@@ -656,6 +718,7 @@ class SearchEngine:
                 speech_version=str(speech_version),
                 phrase=phrase,
                 limit=cfg.candidate_k,
+                use_rerank=use_rerank,
             )
         speech_ms = (time.perf_counter() - speech_started) * 1000
 
@@ -1547,6 +1610,15 @@ class SearchEngine:
         if not speech:
             return sorted(visual, key=lambda hit: (-hit.score, hit.start_s))
         if not visual:
+            if any("speech_v2_rank" in hit.explain for hit in speech):
+                return sorted(
+                    speech,
+                    key=lambda hit: (
+                        hit.explain.get("speech_v2_rank", float("inf")),
+                        -hit.score,
+                        hit.start_s,
+                    ),
+                )
             return sorted(speech, key=lambda hit: (-hit.score, hit.start_s))
         speech_weight = self._settings.search.speech_weight * (1.6 if intent else 1.0)
         visual_ordered = sorted(visual, key=lambda hit: (-hit.score, hit.start_s))
@@ -1601,7 +1673,17 @@ class SearchEngine:
         speech_version: str,
         phrase: bool,
         limit: int,
+        use_rerank: bool,
     ) -> list[SearchHit]:
+        if self._settings.search.speech_fusion_mode == "v2":
+            return await self._search_speech_v2(
+                query,
+                caption_query,
+                video_id=video_id,
+                speech_version=speech_version,
+                phrase=phrase,
+                use_rerank=use_rerank,
+            )
         expansions = speech_query_expansions(
             query, enabled=self._settings.search.speech_query_aliases
         )
@@ -1834,6 +1916,633 @@ class SearchEngine:
                 )
             )
         return results
+
+    async def _search_speech_v2(
+        self,
+        query: str,
+        caption_query: NDArray[np.float32],
+        *,
+        video_id: str | None,
+        speech_version: str,
+        phrase: bool,
+        use_rerank: bool,
+    ) -> list[SearchHit]:
+        cfg = self._settings.search
+        static_expansions = speech_query_expansions(
+            query, enabled=cfg.speech_query_aliases
+        )
+        llm_understanding = None
+        if (
+            cfg.speech_expansion_mode == "llm"
+            and self._speech_query_understanding is not None
+        ):
+            try:
+                llm_understanding = await self._speech_query_understanding.expand(query)
+            except Exception as exc:
+                logger.warning("speech_query_understanding_failed", error=str(exc))
+                llm_understanding = None
+        understanding = merge_query_understanding(
+            query,
+            llm_understanding,
+            static_expansions,
+            max_variants=12 if llm_understanding is not None else 4,
+        )
+        variants = list(understanding.variants)
+        if (
+            cfg.speech_translate
+            and self._speech_translator is not None
+            and not _has_devanagari(query)
+        ):
+            try:
+                translated = await self._speech_translator.translate(query)
+            except Exception as exc:
+                logger.warning("speech_translate_failed", error=str(exc))
+                translated = None
+            if translated and translated not in variants:
+                variants.append(translated)
+
+        extra_vectors: list[NDArray[np.float32]] = []
+        if len(variants) > 1:
+            matrix = await self._text_embedder.embed(variants[1:])
+            extra_vectors = list(matrix)
+        query_vectors: list[tuple[str, NDArray[np.float32]]] = [
+            (variants[0], caption_query),
+            *[
+                (variant, vector)
+                for variant, vector in zip(variants[1:], extra_vectors, strict=True)
+            ],
+        ]
+
+        signal_limit = cfg.speech_candidates_per_signal
+        dense_lists, lexical_lists = await asyncio.gather(
+            asyncio.gather(
+                *(
+                    self._vectors.search_speech(
+                        vector=vector,
+                        limit=signal_limit,
+                        video_id=video_id,
+                        index_version=speech_version,
+                    )
+                    for _, vector in query_vectors
+                )
+            ),
+            asyncio.gather(
+                *(
+                    self._metadata.search_speech(
+                        variant,
+                        video_id=video_id,
+                        index_version=speech_version,
+                        limit=signal_limit,
+                        phrase=phrase and position == 0,
+                    )
+                    for position, variant in enumerate(variants)
+                )
+            ),
+        )
+
+        candidates_by_id: dict[str, _SpeechV2Candidate] = {}
+        for dense_hits in dense_lists:
+            for rank, dense_hit in enumerate(dense_hits, start=1):
+                candidate = candidates_by_id.get(dense_hit.chunk_id)
+                if candidate is None:
+                    candidate = _SpeechV2Candidate(
+                        chunk_id=dense_hit.chunk_id,
+                        video_id=dense_hit.video_id,
+                        index=dense_hit.index,
+                        start_s=dense_hit.start_s,
+                        end_s=dense_hit.end_s,
+                        text=dense_hit.text,
+                        lang=dense_hit.lang,
+                    )
+                    candidates_by_id[dense_hit.chunk_id] = candidate
+                if candidate.dense_score is None or dense_hit.score > candidate.dense_score:
+                    candidate.dense_score = dense_hit.score
+                candidate.dense_rank = (
+                    rank
+                    if candidate.dense_rank is None
+                    else min(candidate.dense_rank, rank)
+                )
+        for lexical_hits in lexical_lists:
+            for rank, lexical_hit in enumerate(lexical_hits, start=1):
+                candidate = candidates_by_id.get(lexical_hit.chunk_id)
+                if candidate is None:
+                    candidate = _SpeechV2Candidate(
+                        chunk_id=lexical_hit.chunk_id,
+                        video_id=lexical_hit.video_id,
+                        index=lexical_hit.idx,
+                        start_s=lexical_hit.start_s,
+                        end_s=lexical_hit.end_s,
+                        text=lexical_hit.text,
+                        lang=lexical_hit.lang,
+                    )
+                    candidates_by_id[lexical_hit.chunk_id] = candidate
+                if lexical_hit.score > candidate.bm25_score:
+                    candidate.bm25_score = lexical_hit.score
+                candidate.bm25_rank = (
+                    rank
+                    if candidate.bm25_rank is None
+                    else min(candidate.bm25_rank, rank)
+                )
+        if not candidates_by_id:
+            return []
+        candidates = list(candidates_by_id.values())
+        candidates.sort(
+            key=lambda candidate: (
+                min(
+                    candidate.dense_rank or 1_000_000,
+                    candidate.bm25_rank or 1_000_000,
+                ),
+                -(candidate.dense_score or 0.0),
+                candidate.start_s,
+            )
+        )
+        candidates = candidates[: cfg.speech_candidate_limit]
+        candidate_ids = [candidate.chunk_id for candidate in candidates]
+        vector_map = await self._vectors.get_speech_vectors(candidate_ids)
+        for candidate in candidates:
+            vector = vector_map.get(candidate.chunk_id)
+            if vector is not None:
+                candidate.sem = max(
+                    float(np.dot(vector, query_vector))
+                    for _, query_vector in query_vectors
+                )
+            elif candidate.dense_score is not None:
+                candidate.sem = candidate.dense_score
+
+        all_chunk_rows = await self._metadata.list_all_speech_chunks(
+            index_version=speech_version
+        )
+        idf_texts = [row.text for row in all_chunk_rows] or [
+            candidate.text for candidate in candidates
+        ]
+        idf = idf_from_texts(idf_texts)
+        unique_videos = sorted({candidate.video_id for candidate in candidates})
+        raw_words_lists = await asyncio.gather(
+            *(
+                self._metadata.list_words(video, index_version=speech_version)
+                for video in unique_videos
+            )
+        )
+        words_by_video: dict[str, list[Word]] = {}
+        canonical_by_video: dict[str, list[CanonicalWord]] = {}
+        for video, word_rows in zip(unique_videos, raw_words_lists, strict=True):
+            words = [
+                Word(
+                    idx=row.idx,
+                    text=row.text,
+                    start_s=row.start_s,
+                    end_s=row.end_s,
+                    confidence=row.confidence,
+                    lang=row.lang,
+                )
+                for row in word_rows
+            ]
+            words_by_video[video] = words
+            canonical_by_video[video] = canonical_words(words)
+        query_key_lists = [canonical_tokens(variant) for variant in variants]
+        for candidate in candidates:
+            canonical = canonical_by_video.get(candidate.video_id, [])
+            chunk_words = [
+                word
+                for word in canonical
+                if word.end_s >= candidate.start_s - 1e-6
+                and word.start_s <= candidate.end_s + 1e-6
+            ]
+            if not chunk_words:
+                tokens = tokenize(candidate.text) or [candidate.text]
+                duration = max(candidate.end_s - candidate.start_s, 0.001)
+                step = duration / max(len(tokens), 1)
+                synthetic = [
+                    Word(
+                        idx=position,
+                        text=token,
+                        start_s=candidate.start_s + position * step,
+                        end_s=candidate.start_s + (position + 1) * step,
+                        confidence=1.0,
+                        lang=candidate.lang,
+                    )
+                    for position, token in enumerate(tokens)
+                ]
+                chunk_words = canonical_words(synthetic)
+            candidate.words = tuple(chunk_words)
+            best_window = LexicalWindowResult(score=0.0)
+            for query_keys in query_key_lists:
+                if not query_keys:
+                    continue
+                window = lexical_window_score(
+                    query_keys,
+                    chunk_words,
+                    idf,
+                    fuzzy_threshold=cfg.speech_lexical_fuzzy_threshold,
+                    order_factor=cfg.speech_lexical_order_factor,
+                    window_extra=cfg.speech_lexical_window_extra,
+                )
+                if window.score > best_window.score:
+                    best_window = window
+            candidate.lex = best_window.score
+            candidate.matched = best_window.matched
+            candidate.lexical = best_window
+
+        semantic_pool = [candidate.sem for candidate in candidates]
+        lexical_pool = [candidate.lex for candidate in candidates]
+        for candidate in candidates:
+            semantic_calibration = calibrate_signal(
+                candidate.sem,
+                semantic_pool,
+                baseline=cfg.speech_sem_b,
+                alpha=cfg.speech_sem_alpha,
+                beta=cfg.speech_sem_beta,
+                epsilon=cfg.calibration_epsilon,
+                z_min=cfg.calibration_z_min,
+                z_max=cfg.calibration_z_max,
+            )
+            lexical_calibration = calibrate_signal(
+                candidate.lex,
+                lexical_pool,
+                baseline=cfg.speech_lex_b,
+                alpha=cfg.speech_lex_alpha,
+                beta=cfg.speech_lex_beta,
+                epsilon=cfg.calibration_epsilon,
+                z_min=cfg.calibration_z_min,
+                z_max=cfg.calibration_z_max,
+            )
+            candidate.z_s = semantic_calibration.z
+            candidate.p_s = semantic_calibration.probability
+            candidate.z_l = lexical_calibration.z
+            candidate.p_l = lexical_calibration.probability
+
+        weights = {
+            "quote": (cfg.speech_quote_lambda_s, cfg.speech_quote_lambda_l),
+            "phrase_intent": (
+                cfg.speech_phrase_intent_lambda_s,
+                cfg.speech_phrase_intent_lambda_l,
+            ),
+            "topic": (cfg.speech_topic_lambda_s, cfg.speech_topic_lambda_l),
+            "unknown": (cfg.speech_unknown_lambda_s, cfg.speech_unknown_lambda_l),
+        }
+        for candidate in candidates:
+            fused = fuse_with_weights(
+                query_type=understanding.query_type,
+                p_s=candidate.p_s,
+                p_l=candidate.p_l,
+                weights=weights,
+                agreement_bonus=cfg.speech_agreement_bonus,
+                score_cap=cfg.speech_fusion_score_cap,
+            )
+            candidate.fusion_score = fused.score
+
+        semantic_rank = [
+            candidate.chunk_id
+            for candidate in sorted(
+                candidates, key=lambda item: (-item.sem, -item.rrf, item.start_s)
+            )
+        ]
+        lexical_rank = [
+            candidate.chunk_id
+            for candidate in sorted(
+                candidates, key=lambda item: (-item.lex, -item.rrf, item.start_s)
+            )
+        ]
+        rrf_scores = rrf_ranking([semantic_rank, lexical_rank], k=_RRF_K)
+        for candidate in candidates:
+            candidate.rrf = rrf_scores.get(candidate.chunk_id, 0.0)
+
+        candidates.sort(
+            key=lambda candidate: (
+                -candidate.fusion_score,
+                -candidate.rrf,
+                candidate.video_id,
+                candidate.start_s,
+            )
+        )
+        selected = candidates[: cfg.speech_rerank_k]
+
+        judge_a_texts: dict[str, str] = {}
+        judge_b_texts: dict[str, str] = {}
+        if use_rerank and selected and (
+            self._speech_judge_a is not None or self._speech_judge_b is not None
+        ):
+            judge_videos = sorted({candidate.video_id for candidate in selected})
+            chunk_lists = await asyncio.gather(
+                *(
+                    self._metadata.list_speech_chunks(
+                        video, index_version=speech_version
+                    )
+                    for video in judge_videos
+                )
+            )
+            chunks_by_video: dict[str, list[SpeechChunkRow]] = dict(
+                zip(judge_videos, chunk_lists, strict=True)
+            )
+            for candidate in selected:
+                speech_chunks = chunks_by_video.get(candidate.video_id, [])
+                position = next(
+                    (
+                        index
+                        for index, row in enumerate(speech_chunks)
+                        if row.idx == candidate.index
+                    ),
+                    None,
+                )
+                if position is None:
+                    nearby_text = candidate.text
+                else:
+                    nearby = speech_chunks[max(0, position - 1) : position + 2]
+                    nearby_text = " ".join(row.text for row in nearby if row.text)
+                judge_a_texts[candidate.chunk_id] = nearby_text or candidate.text
+                raw_words = words_by_video.get(candidate.video_id, [])
+                window_words = [
+                    word
+                    for word in raw_words
+                    if word.end_s >= candidate.start_s - 15.0
+                    and word.start_s <= candidate.end_s + 15.0
+                ]
+                judge_b_texts[candidate.chunk_id] = (
+                    " ".join(word.text for word in window_words) or candidate.text
+                )
+
+            targets: list[tuple[_SpeechV2Candidate, str]] = []
+            coroutines: list[Any] = []
+
+            async def _score_judge(
+                judge: SpeechJudge, text: str
+            ) -> float | None:
+                try:
+                    return await judge.score(query, text)
+                except Exception as exc:
+                    logger.warning("speech_judge_failed", error=str(exc))
+                    return None
+
+            for candidate in selected:
+                if self._speech_judge_a is not None:
+                    targets.append((candidate, "a"))
+                    coroutines.append(
+                        _score_judge(
+                            self._speech_judge_a,
+                            judge_a_texts.get(candidate.chunk_id, candidate.text),
+                        )
+                    )
+                if self._speech_judge_b is not None:
+                    targets.append((candidate, "b"))
+                    coroutines.append(
+                        _score_judge(
+                            self._speech_judge_b,
+                            judge_b_texts.get(candidate.chunk_id, candidate.text),
+                        )
+                    )
+            judge_results = (
+                await asyncio.gather(*coroutines) if coroutines else []
+            )
+            for (candidate, judge_name), raw_score in zip(
+                targets, judge_results, strict=True
+            ):
+                if judge_name == "a":
+                    candidate.judge_a_raw = raw_score
+                else:
+                    candidate.judge_b_raw = raw_score
+
+        passing: list[_SpeechV2Candidate] = []
+        for candidate in selected:
+            calibrated = calibrate_judges(
+                candidate.judge_a_raw,
+                candidate.judge_b_raw,
+                temperature_a=cfg.speech_judge_t_a,
+                temperature_b=cfg.speech_judge_t_b,
+            )
+            candidate.judge_a_p = calibrated.p_a
+            candidate.judge_b_p = calibrated.p_b
+            candidate.l_rr = calibrated.l_rr
+            scored = final_rerank_score(
+                candidate.fusion_score,
+                l_rr=calibrated.l_rr,
+                rerank_weight=cfg.speech_rerank_weight,
+                score_floor=cfg.speech_rerank_score_floor,
+                score_cap=cfg.speech_rerank_score_cap,
+            )
+            candidate.final_score = scored.score
+            if candidate.final_score >= cfg.speech_tau:
+                passing.append(candidate)
+        passing.sort(
+            key=lambda candidate: (
+                -candidate.final_score,
+                -candidate.rrf,
+                candidate.start_s,
+            )
+        )
+
+        v2_hits: list[SearchHit] = []
+        for rank, candidate in enumerate(passing, start=1):
+            boundary_words = canonical_by_video.get(
+                candidate.video_id, list(candidate.words)
+            )
+            start_s, end_s = boundary_from_window(
+                candidate.matched,
+                boundary_words,
+                fallback_start_s=candidate.start_s,
+                fallback_end_s=candidate.end_s,
+                pad_s=cfg.speech_pad_s,
+                sentence_extend_s=cfg.speech_sentence_extend_s,
+            )
+            matched_words = list(dict.fromkeys(word.text for word in candidate.matched))
+            matched_window = [
+                {
+                    "word_index": word.word_index,
+                    "text": word.text,
+                    "start_s": word.start_s,
+                    "end_s": word.end_s,
+                }
+                for word in candidate.matched
+            ]
+            breakdown = [
+                _step(
+                    "1. Query understanding",
+                    "LLM JSON expansion with static fallback; original is variant 0",
+                    float(len(variants)),
+                    inputs={"expanded": float(max(0, len(variants) - 1))},
+                ),
+                _step(
+                    "2. Candidate generation",
+                    "dense top N per variant + BM25 top N per variant; rank-based, no floor",
+                    float(cfg.speech_candidates_per_signal),
+                    inputs={
+                        "candidates": float(len(candidates)),
+                        "semantic_raw": candidate.sem,
+                        "bm25": candidate.bm25_score,
+                    },
+                ),
+                _step(
+                    "3. Semantic calibration",
+                    "sigmoid(sem_alpha * (sem - sem_b) + sem_beta * z_s)",
+                    candidate.p_s,
+                    inputs={
+                        "sem": candidate.sem,
+                        "z_s": candidate.z_s,
+                        "sem_alpha": cfg.speech_sem_alpha,
+                        "sem_b": cfg.speech_sem_b,
+                        "sem_beta": cfg.speech_sem_beta,
+                    },
+                ),
+                _step(
+                    "4. Lexical calibration",
+                    "sigmoid(lex_alpha * (lex - lex_b) + lex_beta * z_l)",
+                    candidate.p_l,
+                    inputs={
+                        "lex": candidate.lex,
+                        "z_l": candidate.z_l,
+                        "lex_alpha": cfg.speech_lex_alpha,
+                        "lex_b": cfg.speech_lex_b,
+                        "lex_beta": cfg.speech_lex_beta,
+                    },
+                ),
+                _step(
+                    "5. Query-type fusion",
+                    "max(lambda_s * p_s, lambda_l * p_l) + bonus * min(...), capped",
+                    candidate.fusion_score,
+                    inputs={
+                        "p_s": candidate.p_s,
+                        "p_l": candidate.p_l,
+                        "agreement_bonus": cfg.speech_agreement_bonus,
+                    },
+                ),
+                _step(
+                    "6. Judge rerank",
+                    "0.5*logit(p_A) + 0.5*logit(p_B) over top speech_rerank_k",
+                    candidate.l_rr or 0.0,
+                    inputs={
+                        "judge_a_P": candidate.judge_a_p or 0.0,
+                        "judge_b_P": candidate.judge_b_p or 0.0,
+                    },
+                ),
+                _step(
+                    "7. Final score",
+                    "sigmoid((1 - w) * logit(clip(R)) + w * L_rr)",
+                    candidate.final_score,
+                    inputs={
+                        "R": candidate.fusion_score,
+                        "L_rr": candidate.l_rr or 0.0,
+                        "rerank_weight": cfg.speech_rerank_weight,
+                        "tau": cfg.speech_tau,
+                    },
+                    status="pass"
+                    if candidate.final_score >= cfg.speech_tau
+                    else "fail",
+                ),
+                _step(
+                    "8. Boundaries",
+                    "matched window +/- pad, sentence extension within sentence_extend_s",
+                    end_s - start_s,
+                    inputs={
+                        "start_s": start_s,
+                        "end_s": end_s,
+                        "pad_s": cfg.speech_pad_s,
+                    },
+                ),
+            ]
+            v2_hits.append(
+                SearchHit(
+                    video_id=candidate.video_id,
+                    segment_id=candidate.chunk_id,
+                    index=candidate.index,
+                    start_s=start_s,
+                    end_s=end_s,
+                    score=candidate.final_score,
+                    caption=None,
+                    matched_by=["speech"],
+                    explain={
+                        "query_type": understanding.query_type,
+                        "variants": variants,
+                        "sem": candidate.sem,
+                        "lex": candidate.lex,
+                        "z_s": candidate.z_s,
+                        "z_l": candidate.z_l,
+                        "p_s": candidate.p_s,
+                        "p_l": candidate.p_l,
+                        "R": candidate.fusion_score,
+                        "judge_a_P": candidate.judge_a_p,
+                        "judge_b_P": candidate.judge_b_p,
+                        "L_rr": candidate.l_rr,
+                        "F": candidate.final_score,
+                        "matched_window": matched_window,
+                        "boundaries_source": (
+                            "matched_window" if candidate.matched else "chunk"
+                        ),
+                        "asr_flags": [],
+                        "speech_semantic": candidate.p_s,
+                        "speech_lexical": candidate.p_l,
+                        "speech_alias_bonus": 0.0,
+                        "speech_bm25": candidate.bm25_score,
+                        "speech_expanded": float(max(0, len(variants) - 1)),
+                        "speech_v2_rank": float(rank),
+                        "fused_rank": float(rank),
+                    },
+                    breakdown=breakdown,
+                    transcript=candidate.text,
+                    matched_words=matched_words,
+                )
+            )
+        return self._merge_speech_v2_hits(
+            v2_hits, query_type=understanding.query_type
+        )
+
+    def _merge_speech_v2_hits(
+        self,
+        hits: list[SearchHit],
+        *,
+        query_type: str,
+    ) -> list[SearchHit]:
+        if not hits:
+            return []
+        cfg = self._settings.search
+        topic = query_type == "topic"
+        max_clip_s = cfg.speech_topic_max_s if topic else cfg.max_clip_s
+        peak_score = max(hit.score for hit in hits)
+        by_video: dict[str, list[SearchHit]] = defaultdict(list)
+        for hit in hits:
+            by_video[hit.video_id].append(hit)
+        merged: list[SearchHit] = []
+        for video_hits in by_video.values():
+            video_hits.sort(key=lambda item: (item.start_s, item.end_s))
+            current: SearchHit | None = None
+            for hit in video_hits:
+                if current is None:
+                    current = hit
+                    continue
+                candidate_end = max(current.end_s, hit.end_s)
+                gap = hit.start_s - current.end_s
+                long_enough = candidate_end - min(current.start_s, hit.start_s) <= max_clip_s
+                allowed = (
+                    gap <= cfg.speech_merge_gap_s
+                    and long_enough
+                    and (
+                        not topic
+                        or should_merge_topic(
+                            current.score,
+                            hit.score,
+                            peak_score=peak_score,
+                            peak_ratio=cfg.speech_topic_peak_ratio,
+                        )
+                    )
+                )
+                if allowed:
+                    current = _merge_pair(
+                        current,
+                        hit,
+                        merge_gap_s=cfg.speech_merge_gap_s,
+                        max_clip_s=max_clip_s,
+                    )
+                else:
+                    merged.append(current)
+                    current = hit
+            if current is not None:
+                merged.append(current)
+        merged.sort(
+            key=lambda item: (
+                item.explain.get("speech_v2_rank", float("inf")),
+                -item.score,
+                item.start_s,
+            )
+        )
+        return merged
 
     async def _per_frame_candidates(
         self,

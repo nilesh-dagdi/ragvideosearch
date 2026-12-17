@@ -26,6 +26,9 @@ PipelineMode = Literal["legacy", "calibrated"]
 QueryType = Literal["object_action", "emotion_event", "unknown"]
 RerankErrorPolicy = Literal["drop", "retrieval_only"]
 RerankConfidenceMode = Literal["heuristic", "logit"]
+SpeechFusionMode = Literal["legacy", "v2"]
+SpeechExpansionMode = Literal["static", "llm"]
+SpeechCrossChannelMode = Literal["separate", "noisy_or"]
 
 
 class _Section(BaseModel):
@@ -169,6 +172,49 @@ class SearchConfig(_Section):
     lexical_candidates: int = Field(default=20, ge=1)
     speech_query_aliases: bool = True
     speech_translate: bool = False
+    speech_fusion_mode: SpeechFusionMode = "legacy"
+    speech_expansion_mode: SpeechExpansionMode = "static"
+    speech_candidates_per_signal: int = Field(default=100, ge=1)
+    speech_candidate_limit: int = Field(default=200, ge=1)
+    speech_sem_alpha: float = Field(default=15.0, ge=0.0)
+    speech_sem_b: float = Field(default=0.62, ge=-1.0, le=1.0)
+    speech_sem_beta: float = Field(default=0.4, ge=0.0)
+    speech_lex_alpha: float = Field(default=10.0, ge=0.0)
+    speech_lex_b: float = Field(default=0.70, ge=-1.0, le=1.0)
+    speech_lex_beta: float = Field(default=0.4, ge=0.0)
+    speech_agreement_bonus: float = Field(default=0.25, ge=0.0)
+    speech_quote_lambda_s: float = Field(default=0.6, ge=0.0)
+    speech_quote_lambda_l: float = Field(default=1.0, ge=0.0)
+    speech_phrase_intent_lambda_s: float = Field(default=1.0, ge=0.0)
+    speech_phrase_intent_lambda_l: float = Field(default=0.7, ge=0.0)
+    speech_topic_lambda_s: float = Field(default=1.0, ge=0.0)
+    speech_topic_lambda_l: float = Field(default=0.4, ge=0.0)
+    speech_unknown_lambda_s: float = Field(default=1.0, ge=0.0)
+    speech_unknown_lambda_l: float = Field(default=0.8, ge=0.0)
+    speech_fusion_score_cap: float = Field(default=0.98, gt=0.0, le=1.0)
+    speech_rerank_score_cap: float = Field(default=0.98, gt=0.0, le=1.0)
+    speech_rerank_score_floor: float = Field(default=0.02, ge=0.0, lt=1.0)
+    speech_rerank_k: int = Field(default=50, ge=1)
+    speech_judge_t_a: float = Field(default=3.0, gt=0.0)
+    speech_judge_t_b: float = Field(default=3.0, gt=0.0)
+    speech_rerank_weight: float = Field(default=0.6, ge=0.0, le=1.0)
+    speech_tau: float = Field(default=0.55, ge=0.0, le=1.0)
+    speech_pad_s: float = Field(default=0.7, ge=0.0)
+    speech_sentence_extend_s: float = Field(default=1.5, ge=0.0)
+    speech_topic_peak_ratio: float = Field(default=0.8, ge=0.0, le=1.0)
+    speech_topic_max_s: float = Field(default=60.0, gt=0.0)
+    speech_merge_gap_s: float = Field(default=1.0, ge=0.0)
+    speech_lexical_merge_gap_s: float = Field(default=1.0, ge=0.0)
+    speech_cross_channel_mode: SpeechCrossChannelMode = "separate"
+    speech_lexical_fuzzy_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    speech_lexical_order_factor: float = Field(default=0.75, ge=0.0, le=1.0)
+    speech_lexical_window_extra: int = Field(default=2, ge=0)
+    speech_asr_hygiene: bool = True
+    speech_no_speech_prob_max: float = Field(default=0.6, ge=0.0, le=1.0)
+    speech_compression_ratio_max: float = Field(default=2.4, ge=0.0)
+    speech_avg_logprob_min: float = Field(default=-1.0, le=0.0)
+    speech_judge_a_url: str | None = None
+    speech_judge_a_model: str = "BAAI/bge-reranker-v2-m3"
     # Scoring pipeline. The calibrated path is opt-in until evaluation improves.
     pipeline: PipelineMode = "legacy"
     # Candidate calibration. In exact mode, visual/caption statistics are
